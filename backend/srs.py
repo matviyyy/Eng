@@ -369,14 +369,13 @@ def _select_session_words(
                 limit -= 1
 
     if session_type == "review_due":
+        # Dedicated Review mode: focus strictly on already-learned words (due first, then in-progress/mastered)
         add_from(due, target_word_count)
         add_from(learning, target_word_count)
         add_from(mastered, target_word_count)
-        add_from(new_words, target_word_count)
     elif session_type == "learn_new":
+        # Dedicated Learn New Words mode: focus strictly on brand-new words (mastery_level == 0)
         add_from(new_words, target_word_count)
-        add_from(learning, target_word_count)
-        add_from(pool, target_word_count)
     elif session_type == "weak_words":
         add_from(weak, target_word_count)
         add_from(due, target_word_count)
@@ -386,7 +385,7 @@ def _select_session_words(
         add_from(mastered, target_word_count)
         add_from(learning, target_word_count)
         add_from(pool, target_word_count)
-    else:  # smart_mix — prioritizes due reviews & respects daily new-words budget!
+    else:  # smart_mix — alternative balanced mode combining due reviews & new words
         due_quota = max(2, int(target_word_count * 0.6))
         default_new = max(2, int(target_word_count * 0.35))
         new_quota = min(default_new, new_words_remaining) if (new_words_remaining is not None and due) else default_new
@@ -400,14 +399,18 @@ def _select_session_words(
     return selected
 
 
+PRACTICE_ONLY_SESSION_TYPES = {"weak_words", "mastered_refresh"}
+
+
 def build_unified_session(
     all_words: list[dict[str, Any]],
-    session_type: str = "smart_mix",
+    session_type: str = "learn_new",
     length: str = "standard",
     enabled_modes: list[str] | None = None,
     category: str = "",
     word_ids: list[int] | None = None,
     new_words_remaining: int | None = None,
+    word_count: int | None = None,
 ) -> dict[str, Any]:
     """
     Build a cohesive multi-format game session following the Active Recall Ladder:
@@ -425,6 +428,8 @@ def build_unified_session(
         "marathon": {"words": 9},
     }.get(length, {"words": 6})
 
+    requested_count = max(1, min(20, int(word_count))) if word_count is not None else length_cfg["words"]
+
     active_modes = [m for m in (enabled_modes or ALL_GAME_MODES) if m in ALL_GAME_MODES]
     if not active_modes:
         active_modes = list(ALL_GAME_MODES)
@@ -436,11 +441,20 @@ def build_unified_session(
     chosen_words = _select_session_words(
         all_words,
         session_type=session_type,
-        target_word_count=min(length_cfg["words"], len(all_words)),
+        target_word_count=min(requested_count, len(all_words)),
         category=category,
         word_ids=word_ids,
         new_words_remaining=new_words_remaining,
     )
+
+    if not chosen_words:
+        if session_type == "learn_new":
+            return {"rounds": [], "words": [], "error": "Усі слова у словнику вже в процесі вивчення! Додай нові слова або встанови тематичний набір у «Словнику»."}
+        if session_type == "review_due":
+            return {"rounds": [], "words": [], "error": "Ще немає вивчених слів для повторення — спершу пройди «Вивчення нових слів»!"}
+        return {"rounds": [], "words": [], "error": "Недостатньо слів для цього режиму."}
+
+    affects_progress = session_type not in PRACTICE_ONLY_SESSION_TYPES
 
     rounds: list[dict[str, Any]] = []
     ex_cursor: dict[int, int] = {}
@@ -625,9 +639,9 @@ def build_unified_session(
         })
         return base
 
-    # Step 0: Discovery cards for brand-new words
+    # Step 0: Discovery cards for ALL brand-new words in this session
     new_in_session = [w for w in chosen_words if int(w.get("mastery_level") or 0) == 0]
-    for w in new_in_session[:4]:
+    for w in new_in_session:
         rounds.append(make_round(w, "discovery", wave=0))
 
     last_mode = ""
@@ -679,9 +693,9 @@ def build_unified_session(
         last_mode = picked
         word_used_modes[w["id"]].add(picked)
 
-    # Wave 3: BOSS FINALE — Speed Match Grid
-    if "speed_match" in active_modes and len(chosen_words) >= 4:
-        boss_words = chosen_words[:5]
+    # Wave 3: BOSS FINALE — Speed Match Grid (scales up to 6 pairs for larger sessions!)
+    if "speed_match" in active_modes and len(chosen_words) >= 3:
+        boss_words = chosen_words[: min(6, len(chosen_words))]
         use_context_boss = random.random() < 0.45 and all(w.get("examples") for w in boss_words)
         pairs = []
         for bw in boss_words:
@@ -713,6 +727,7 @@ def build_unified_session(
 
     return {
         "session_type": session_type,
+        "affects_progress": affects_progress,
         "length": length,
         "word_count": len(chosen_words),
         "total_rounds": len(rounds),

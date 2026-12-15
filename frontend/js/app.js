@@ -23,6 +23,7 @@ class LexiQuestApp {
       updateConfig: null,
       network: null,
       lastUpdateCheck: null,
+      activeGame: null,
     };
   }
 
@@ -30,14 +31,38 @@ class LexiQuestApp {
     this.bindShellEvents();
     const ok = await this.refreshBootstrap();
     if (!ok) return;
-    await this.navigate('dashboard');
+    // Auto-resume an unfinished game if the app was closed mid-session!
+    const saved = this.state.activeGame;
+    if (saved && saved.rounds?.length && saved.index < saved.rounds.length) {
+      this.toast(`▶ Продовжено збережену гру (Раунд ${saved.index + 1} / ${saved.rounds.length})`, 'info');
+      await this.navigate('game');
+    } else {
+      await this.navigate('dashboard');
+    }
     this.checkAutoUpdatesInBackground();
+  }
+
+  setActiveGameState(gameState) {
+    this.state.activeGame = gameState || null;
+    this.renderSidebarHud();
   }
 
   bindShellEvents() {
     document.querySelector('#brand-home')?.addEventListener('click', () => this.navigate('dashboard'));
     document.querySelector('#profile-switcher-btn')?.addEventListener('click', () => this.openProfileModal());
     document.querySelector('#btn-quick-add')?.addEventListener('click', () => this.navigate('add'));
+    document.querySelector('#topbar-level-pill')?.addEventListener('click', () => {
+      sfx.click();
+      this.navigate('stats');
+    });
+
+    document.querySelector('#global-search-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = document.querySelector('#global-search-input');
+      const q = (input?.value || '').trim();
+      sfx.click();
+      this.navigate('vocabulary', { initialSearch: q });
+    });
 
     document.querySelectorAll('#nav-list .nav-item').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -90,6 +115,7 @@ class LexiQuestApp {
       this.state.categories = data.categories || [];
       this.state.updateConfig = data.update_config || null;
       this.state.network = data.network || null;
+      this.state.activeGame = data.active_game || null;
       if (data.profile) {
         setApiProfileId(data.profile.id);
         this.updateProfileState(data.profile);
@@ -117,11 +143,21 @@ class LexiQuestApp {
 
   updateProfileState(profile) {
     this.state.profile = profile;
-    // Apply per-profile theme & accent color!
-    document.documentElement.setAttribute('data-theme', profile.theme || 'dark');
-    if (profile.accent_color) {
-      document.documentElement.style.setProperty('--accent', profile.accent_color);
-      document.documentElement.style.setProperty('--accent-glow', `${profile.accent_color}45`);
+    const theme = profile.theme || 'light';
+    document.documentElement.setAttribute('data-theme', theme);
+    const rootStyle = document.documentElement.style;
+    const color = (profile.accent_color || '').toLowerCase();
+    const isDefaultIndigo = !color || color === '#5b4ee6' || color === '#7c5cff' || color === '#7b6eff';
+    if (isDefaultIndigo) {
+      rootStyle.removeProperty('--accent');
+      rootStyle.removeProperty('--accent-hover');
+      rootStyle.removeProperty('--accent-soft');
+      rootStyle.removeProperty('--accent-glow');
+    } else {
+      rootStyle.setProperty('--accent', profile.accent_color);
+      rootStyle.setProperty('--accent-hover', profile.accent_color);
+      rootStyle.setProperty('--accent-soft', `${profile.accent_color}1f`);
+      rootStyle.setProperty('--accent-glow', `${profile.accent_color}33`);
     }
     configureAudio({
       enabled: profile.sound_enabled,
@@ -137,27 +173,48 @@ class LexiQuestApp {
     const upd = this.state.updateConfig;
     if (p) {
       const lvl = p.level_info || { level: 1, rank: 'Новачок' };
-      document.querySelector('#nav-avatar').textContent = p.avatar || '🦁';
-      document.querySelector('#nav-profile-name').textContent = p.name || 'Гравець';
-      document.querySelector('#nav-profile-lvl').textContent = `Рівень ${lvl.level} · ${lvl.rank}`;
-      document.querySelector('#hud-streak').textContent = p.streak_days || 0;
-      document.querySelector('#hud-sparks').textContent = p.sparks ?? 0;
-      document.querySelector('#hud-xp').textContent = p.xp ?? 0;
-      document.querySelector('#btn-toggle-theme').textContent = p.theme === 'dark' ? '🌙' : '☀️';
-      document.querySelector('#btn-toggle-sound').textContent = p.sound_enabled ? '🔊' : '🔇';
+      const streak = Number(p.streak_days || 0);
+      const mod10 = streak % 10;
+      const mod100 = streak % 100;
+      const dayWord = (mod10 === 1 && mod100 !== 11) ? 'день' : (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) ? 'дні' : 'днів';
+
+      const setText = (sel, val) => {
+        const el = document.querySelector(sel);
+        if (el) el.textContent = val;
+      };
+      setText('#nav-avatar', p.avatar || '🦁');
+      setText('#nav-profile-name', p.name || 'Гравець');
+      const streakEl = document.querySelector('#nav-profile-streak');
+      if (streakEl) streakEl.innerHTML = `🔥 <span id="hud-streak">${streak}</span> ${dayWord}`;
+      setText('#topbar-lvl-tag', `Lvl ${lvl.level}`);
+      setText('#topbar-rank-text', lvl.rank);
+      setText('#hud-xp', p.xp ?? 0);
+      setText('#hud-sparks', p.sparks ?? 0);
+      setText('#btn-toggle-theme', p.theme === 'dark' ? '🌙' : '☀️');
+      setText('#btn-toggle-sound', p.sound_enabled ? '🔊' : '🔇');
     }
     if (s) {
-      document.querySelector('#nav-words-count').textContent = s.total_words ?? 0;
+      const wc = document.querySelector('#nav-words-count');
+      if (wc) wc.textContent = s.total_words ?? 0;
       const dueBadge = document.querySelector('#nav-due-badge');
-      if (s.due_count > 0) {
-        dueBadge.textContent = s.due_count;
-        dueBadge.hidden = false;
-      } else {
-        dueBadge.hidden = true;
+      if (dueBadge) {
+        const ag = this.state.activeGame;
+        if (ag && ag.rounds?.length && ag.index < ag.rounds.length) {
+          dueBadge.textContent = `▶ ${ag.index + 1}/${ag.rounds.length}`;
+          dueBadge.style.background = 'var(--emerald)';
+          dueBadge.hidden = false;
+        } else if (s.due_count > 0) {
+          dueBadge.textContent = s.due_count;
+          dueBadge.style.background = 'var(--rose)';
+          dueBadge.hidden = false;
+        } else {
+          dueBadge.hidden = true;
+        }
       }
     }
     if (upd?.current_version) {
-      document.querySelector('#sidebar-version').textContent = `v${upd.current_version}`;
+      const verEl = document.querySelector('#sidebar-version');
+      if (verEl) verEl.textContent = `v${upd.current_version}`;
     }
   }
 
@@ -178,7 +235,7 @@ class LexiQuestApp {
     } else if (route === 'add') {
       await renderAddWordView(main, this, params);
     } else if (route === 'vocabulary') {
-      await renderVocabularyView(main, this);
+      await renderVocabularyView(main, this, params);
     } else if (route === 'stats') {
       await renderStatsView(main, this);
     } else if (route === 'settings') {

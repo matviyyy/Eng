@@ -6,9 +6,9 @@ import { api } from '../api.js';
 import { sfx, speakEnglish } from '../audio.js';
 import { esc, formatNextReview, highlightWord, masteryDotsHtml, masteryLabel, retrievabilityBadgeHtml } from '../utils.js';
 
-export async function renderVocabularyView(container, app) {
+export async function renderVocabularyView(container, app, params = {}) {
   let activeTab = 'words'; // 'words' | 'packs'
-  const filters = { search: '', stage: 'all', scope: 'all', category: '', sort: 'recent' };
+  const filters = { search: params.initialSearch || '', stage: 'all', scope: 'all', category: '', sort: 'recent' };
   let wordsCache = [];
   let packsCache = [];
 
@@ -252,7 +252,7 @@ export async function renderVocabularyView(container, app) {
 
     slot.querySelector('#voc-practice-filtered')?.addEventListener('click', () => {
       const ids = wordsCache.slice(0, 9).map((w) => w.id);
-      app.navigate('game', { autoStart: true, word_ids: ids, length: 'standard' });
+      app.navigate('game', { autoStart: true, session_type: 'weak_words', affects_progress: false, word_ids: ids, length: 'standard' });
     });
 
     slot.querySelectorAll('[data-say]').forEach((b) => {
@@ -274,7 +274,7 @@ export async function renderVocabularyView(container, app) {
 
     slot.querySelectorAll('[data-train]').forEach((b) => {
       b.addEventListener('click', () => {
-        app.navigate('game', { autoStart: true, word_ids: [Number(b.dataset.train)], length: 'quick' });
+        app.navigate('game', { autoStart: true, session_type: 'weak_words', affects_progress: false, word_ids: [Number(b.dataset.train)], length: 'quick' });
       });
     });
 

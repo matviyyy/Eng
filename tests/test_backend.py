@@ -209,12 +209,19 @@ class LexiQuestTestSuite(unittest.TestCase):
             ],
         })
 
-        # Build a release v1.0.5 into shared folder using real source copy
+        # Verify user's database, profile XP, FSRS progress, paused game & custom word ALL survived 100% intact!
+        user_db.update_profile(1, {"name": "Матвій", "daily_new_limit": 12})
+        w_cherish = user_db.find_word_by_text("cherish", 1)
+        srs_up = compute_srs_update(w_cherish, is_correct=True, game_mode="cloze")
+        user_db.record_review_and_update_progress(1, w_cherish["id"], "cloze", True, 2100, False, 15, srs_up, example_index=0)
+        user_db.save_active_game(1, {"index": 3, "rounds": [{"mode": "choice"}] * 8, "combo": 2})
+
+        # Build a v1.2.0 release into shared folder using real source copy
         rel_source_dir = self.tmp_path / "rel_source"
         shutil.copytree(install_dir, rel_source_dir, ignore=shutil.ignore_patterns("data"))
         release_share = self.tmp_path / "shared_updates_folder"
         builder = UpdateManager(rel_source_dir, Database(self.tmp_path / "builder.db"))
-        bundle = builder.build_release_bundle(output_dir=release_share, new_version="1.0.5", changelog_note="Тестове оновлення")
+        bundle = builder.build_release_bundle(output_dir=release_share, new_version="1.2.0", changelog_note="Тестове оновлення")
         self.assertTrue(bundle["ok"])
         self.assertTrue(Path(bundle["zip_path"]).exists())
 
@@ -223,16 +230,26 @@ class LexiQuestTestSuite(unittest.TestCase):
         updater.save_config({"source_type": "folder", "source_value": str(release_share), "auto_update_enabled": True})
         chk = updater.check_for_updates()
         self.assertTrue(chk["update_available"], f"Update check failed: {chk}")
-        self.assertEqual(chk["latest_version"], "1.0.5")
+        self.assertEqual(chk["latest_version"], "1.2.0")
 
         applied = updater.apply_update(download_url=chk["download_url"], source_type="folder", expected_sha256=chk["sha256"])
         self.assertTrue(applied["ok"], f"Apply failed: {applied}")
-        self.assertEqual(applied["new_version"], "1.0.5")
+        self.assertEqual(applied["new_version"], "1.2.0")
         self.assertTrue(Path(applied["backup_path"]).exists())
 
-        # Verify user's database & custom word survived 100% intact!
+        # Verify ALL data & progress survived 100% intact after update!
         reloaded_db = Database(install_dir / "data" / "lexiquest.db")
-        self.assertIsNotNone(reloaded_db.find_word_by_text("cherish", 1))
+        reloaded_prof = reloaded_db.get_profile(1)
+        self.assertEqual(reloaded_prof["name"], "Матвій")
+        self.assertEqual(reloaded_prof["daily_new_limit"], 12)
+        self.assertGreater(reloaded_prof["xp"], 0)
+        reloaded_word = reloaded_db.find_word_by_text("cherish", 1)
+        self.assertIsNotNone(reloaded_word)
+        self.assertEqual(reloaded_word["mastery_level"], 1)
+        self.assertEqual(reloaded_word["fsrs_state"], "learning")
+        reloaded_paused = reloaded_db.get_active_game(1)
+        self.assertIsNotNone(reloaded_paused)
+        self.assertEqual(reloaded_paused["index"], 3)
 
     def test_05_http_api_end_to_end(self):
         server, _ = create_server(APP_ROOT, port=0, host="127.0.0.1", db_path=self.db_path)
@@ -267,10 +284,49 @@ class LexiQuestTestSuite(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertGreater(pk["added"], 0)
 
-            # Start unified game session & submit answer & finish
-            st, sess = call("POST", "/api/game/session/start", {"session_type": "smart_mix", "length": "quick"})
+            # 1) Start primary 'learn_new' with custom word_count=5 -> Discovery for ALL 5 + mixed formats + Boss!
+            st, sess = call("POST", "/api/game/session/start", {"session_type": "learn_new", "word_count": 5})
             self.assertEqual(st, 200)
-            first_graded = next(r for r in sess["rounds"] if r.get("word_id"))
+            self.assertEqual(sess["word_count"], 5)
+            self.assertTrue(sess["affects_progress"])
+            self.assertEqual(sum(1 for r in sess["rounds"] if r["mode"] == "discovery"), 5)
+            self.assertEqual(sess["rounds"][-1]["mode"], "speed_match")
+
+            # 2) Save paused active game, read it back via /api/game/active & /api/bootstrap!
+            st, _ = call("PUT", "/api/game/active", {"session": sess, "rounds": sess["rounds"], "index": 4, "combo": 3})
+            self.assertEqual(st, 200)
+            st, act = call("GET", "/api/game/active")
+            self.assertEqual(st, 200)
+            self.assertEqual(act["active_game"]["index"], 4)
+
+            # 3) Practice-only mode ('weak_words') MUST NOT affect stats, XP, or word progress!
+            st, before_stats = call("GET", "/api/stats")
+            st, prac_sess = call("POST", "/api/game/session/start", {"session_type": "weak_words", "length": "quick"})
+            self.assertEqual(st, 200)
+            self.assertFalse(prac_sess["affects_progress"])
+            prac_round = next(r for r in prac_sess["rounds"] if r.get("word_id"))
+            st, prac_ans = call("POST", "/api/game/answer", {
+                "word_id": prac_round["word_id"],
+                "game_mode": prac_round["mode"],
+                "is_correct": True,
+                "affects_progress": False,
+            })
+            self.assertEqual(st, 200)
+            self.assertTrue(prac_ans["practice_only"])
+            self.assertEqual(prac_ans["xp_earned"], 0)
+            st, prac_fin = call("POST", "/api/game/session/finish", {
+                "session_type": "weak_words",
+                "affects_progress": False,
+                "total_rounds": 4,
+                "correct_rounds": 4,
+            })
+            self.assertTrue(prac_fin["practice_only"])
+            st, after_prac_stats = call("GET", "/api/stats")
+            self.assertEqual(before_stats["profile"]["xp"], after_prac_stats["profile"]["xp"])
+            self.assertEqual(before_stats["summary"]["total_reviews"], after_prac_stats["summary"]["total_reviews"])
+
+            # 4) Graded answer & finish DO update XP, progress & achievements, and clear active_game!
+            first_graded = next(r for r in sess["rounds"] if r.get("word_id") and r["mode"] != "discovery")
             st, ans = call("POST", "/api/game/answer", {
                 "word_id": first_graded["word_id"],
                 "game_mode": first_graded["mode"],
@@ -278,12 +334,14 @@ class LexiQuestTestSuite(unittest.TestCase):
                 "response_ms": 1800,
                 "combo": 1,
                 "example_index": 0,
+                "affects_progress": True,
             })
             self.assertEqual(st, 200)
             self.assertGreater(ans["xp_earned"], 0)
 
             st, fin = call("POST", "/api/game/session/finish", {
-                "session_type": "smart_mix",
+                "session_type": "learn_new",
+                "affects_progress": True,
                 "total_rounds": 8,
                 "correct_rounds": 8,
                 "max_combo": 8,
@@ -294,6 +352,8 @@ class LexiQuestTestSuite(unittest.TestCase):
             })
             self.assertEqual(st, 200)
             self.assertTrue(any(a["id"] == "first_step" for a in fin["newly_unlocked"]))
+            st, act_after = call("GET", "/api/game/active")
+            self.assertIsNone(act_after["active_game"])
 
             # HTML index served cleanly
             with urllib.request.urlopen(base + "/", timeout=5) as r:

@@ -7,7 +7,7 @@ import { configureAudio, sfx, speakEnglish } from '../audio.js';
 import { esc } from '../utils.js';
 
 const AVATAR_OPTIONS = ['🦁', '🦋', '🦊', '🐼', '🐱', '🦄', '🦉', '🐯', '🌟', '🚀', '🌸', '👑'];
-const COLOR_OPTIONS = ['#7c5cff', '#ec4899', '#10b981', '#38bdf8', '#f59e0b', '#f43f5e', '#6366f1', '#14b8a6'];
+const COLOR_OPTIONS = ['#5b4ee6', '#ec4899', '#10b981', '#0ea5e9', '#f59e0b', '#e11d48', '#6366f1', '#14b8a6'];
 
 export async function renderSettingsView(container, app) {
   await app.refreshBootstrap(true);

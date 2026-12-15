@@ -247,6 +247,12 @@ class Database:
                     payload_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS active_game_sessions (
+                    profile_id INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+                    state_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             self._migrate_schema_conn(conn)
@@ -287,14 +293,14 @@ class Database:
                     INSERT INTO profiles (name, avatar, accent_color, daily_goal, theme, created_at)
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    ("Гравець 1", "🦁", "#7c5cff", 15, "dark", now),
+                    ("Гравець 1", "🦁", "#5b4ee6", 15, "light", now),
                 )
                 conn.execute(
                     """
                     INSERT INTO profiles (name, avatar, accent_color, daily_goal, theme, created_at)
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    ("Гравець 2", "🦋", "#ec4899", 15, "dark", now),
+                    ("Гравець 2", "🦋", "#ec4899", 15, "light", now),
                 )
 
             defaults = {
@@ -1280,15 +1286,15 @@ class Database:
                     level = 1
                 heatmap.append({"date": d_str, "reviews": revs, "xp": xp, "level": level})
 
-            # Last 14 days detailed chart
-            daily_14 = []
-            for offset in range(13, -1, -1):
+            # Last 30 days detailed chart (daily_14 is slice of last 14 days)
+            daily_30 = []
+            for offset in range(29, -1, -1):
                 d_obj = today - timedelta(days=offset)
                 d_str = d_obj.isoformat()
                 row = act_map.get(d_str)
                 revs = int(row["reviews_count"]) if row else 0
                 corr = int(row["correct_count"]) if row else 0
-                daily_14.append(
+                daily_30.append(
                     {
                         "date": d_str,
                         "label": d_obj.strftime("%d.%m"),
@@ -1297,8 +1303,21 @@ class Database:
                         "accuracy": round((corr / revs) * 100) if revs else 0,
                         "xp": int(row["xp_earned"]) if row else 0,
                         "new_words": int(row["new_words_learned"]) if row else 0,
+                        "study_seconds": int(row["study_seconds"]) if row else 0,
                     }
                 )
+            daily_14 = daily_30[-14:]
+
+            # 7-day rolling accuracy & study minutes + total sessions count
+            last7 = daily_30[-7:]
+            wk_revs = sum(d["reviews"] for d in last7)
+            wk_corr = sum(d["correct"] for d in last7)
+            weekly_accuracy_pct = round((wk_corr / wk_revs) * 100, 1) if wk_revs else accuracy_pct
+            weekly_study_minutes = round(sum(d["study_seconds"] for d in last7) / 60, 1)
+            total_sessions_cnt = conn.execute(
+                "SELECT COUNT(*) FROM game_sessions WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchone()[0]
 
             # Performance by unified game mode
             mode_rows = conn.execute(
@@ -1350,6 +1369,14 @@ class Database:
                     "SELECT COUNT(*) FROM user_word_progress WHERE profile_id = ? AND mastery_level >= 5",
                     (pid,),
                 ).fetchone()[0]
+                pr_learned = conn.execute(
+                    "SELECT COUNT(*) FROM user_word_progress WHERE profile_id = ? AND mastery_level >= 1",
+                    (pid,),
+                ).fetchone()[0]
+                pr_total_w = conn.execute(
+                    "SELECT COUNT(*) FROM words WHERE is_shared = 1 OR owner_profile_id = ?",
+                    (pid,),
+                ).fetchone()[0]
                 pr_streak = int(pr["streak_days"] or 0)
                 if pr["last_study_date"]:
                     try:
@@ -1365,8 +1392,11 @@ class Database:
                         "accent_color": pr["accent_color"],
                         "xp": int(pr["xp"] or 0),
                         "level": calc_level_info(int(pr["xp"] or 0))["level"],
+                        "rank": calc_level_info(int(pr["xp"] or 0))["rank"],
                         "streak_days": pr_streak,
                         "mastered": int(mast),
+                        "learned_words": int(pr_learned),
+                        "total_words": int(pr_total_w),
                         "weekly_xp": int(wk["wk_xp"] or 0),
                         "weekly_reviews": int(wk["wk_rev"] or 0),
                         "today_reviews": int(td["rev"]) if td else 0,
@@ -1417,16 +1447,19 @@ class Database:
                 "learned_words": learned_words,
                 "due_count": due_count,
                 "total_reviews": total_reviews,
+                "total_sessions": int(total_sessions_cnt or 0),
                 "accuracy_pct": accuracy_pct,
+                "weekly_accuracy_pct": weekly_accuracy_pct,
                 "avg_response_ms": avg_response_ms,
                 "total_study_minutes": round(int(profile["total_study_seconds"] or 0) / 60, 1),
+                "weekly_study_minutes": weekly_study_minutes,
             },
             "mastery_distribution": [
-                {"level": 0, "label": "Нові", "count": mastery_dist[0], "color": "#64748b"},
-                {"level": 1, "label": "Початок", "count": mastery_dist[1], "color": "#f59e0b"},
-                {"level": 2, "label": "Знайомі", "count": mastery_dist[2], "color": "#38bdf8"},
-                {"level": 3, "label": "Закріплення", "count": mastery_dist[3], "color": "#818cf8"},
-                {"level": 4, "label": "Впевнені", "count": mastery_dist[4], "color": "#a855f7"},
+                {"level": 0, "label": "Нові", "count": mastery_dist[0], "color": "#5b4ee6"},
+                {"level": 1, "label": "Початок", "count": mastery_dist[1], "color": "#8b80f9"},
+                {"level": 2, "label": "Знайомі", "count": mastery_dist[2], "color": "#cbd5e1"},
+                {"level": 3, "label": "Закріплення", "count": mastery_dist[3], "color": "#94a3b8"},
+                {"level": 4, "label": "Впевнені", "count": mastery_dist[4], "color": "#6ee7b7"},
                 {"level": 5, "label": "Засвоєні", "count": mastery_dist[5], "color": "#10b981"},
             ],
             "cefr_distribution": [
@@ -1436,6 +1469,7 @@ class Database:
             ],
             "heatmap": heatmap,
             "daily_14": daily_14,
+            "daily_30": daily_30,
             "game_modes": game_modes,
             "weak_words": weak_words[:10],
             "mastered_recent": [
@@ -1447,6 +1481,43 @@ class Database:
             "word_of_the_day": wotd,
             "achievements": self.list_achievements(profile_id),
         }
+
+    # ---------------- Active (Paused / Resumable) Game Sessions ----------------
+
+    def get_active_game(self, profile_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT state_json, updated_at FROM active_game_sessions WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchone()
+            if not row:
+                return None
+            try:
+                state = json.loads(row["state_json"])
+                if isinstance(state, dict):
+                    state["saved_at"] = row["updated_at"]
+                    return state
+            except Exception:
+                return None
+        return None
+
+    def save_active_game(self, profile_id: int, state: dict[str, Any]) -> None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO active_game_sessions (profile_id, state_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(profile_id) DO UPDATE SET
+                    state_json = excluded.state_json,
+                    updated_at = excluded.updated_at
+                """,
+                (profile_id, json.dumps(state, ensure_ascii=False), now),
+            )
+
+    def clear_active_game(self, profile_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM active_game_sessions WHERE profile_id = ?", (profile_id,))
 
     # ---------------- Lookup Cache ----------------
 

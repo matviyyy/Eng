@@ -74,6 +74,9 @@ export const api = {
     }),
 
   startGameSession: (opts) => request('/api/game/session/start', { method: 'POST', body: opts }),
+  getActiveGame: () => request('/api/game/active'),
+  saveActiveGame: (state) => request('/api/game/active', { method: 'PUT', body: state }),
+  clearActiveGame: () => request('/api/game/active', { method: 'DELETE' }),
   submitAnswer: (payload) => request('/api/game/answer', { method: 'POST', body: payload }),
   spendPowerup: (cost) => request('/api/game/powerup', { method: 'POST', body: { cost } }),
   finishGameSession: (payload) => request('/api/game/session/finish', { method: 'POST', body: payload }),

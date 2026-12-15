@@ -192,6 +192,7 @@ def make_handler(ctx: AppContext):
                     "stats": ctx.db.get_statistics(pid),
                     "categories": ctx.db.get_categories(pid),
                     "update_config": ctx.updater.get_config(),
+                    "active_game": ctx.db.get_active_game(pid),
                     "network": {
                         "local_url": f"http://127.0.0.1:{ctx.port}",
                         "lan_url": f"http://{lan_ip}:{ctx.port}",
@@ -257,6 +258,10 @@ def make_handler(ctx: AppContext):
                 res["already_in_vocabulary"] = bool(existing)
                 res["existing_word_id"] = existing["id"] if existing else None
                 self._send_json(res)
+                return
+
+            if path == "/api/game/active":
+                self._send_json({"active_game": ctx.db.get_active_game(pid)})
                 return
 
             if path == "/api/stats":
@@ -359,19 +364,26 @@ def make_handler(ctx: AppContext):
                 daily_new_limit = int(prof.get("daily_new_limit") or 10)
                 today_new = int((prof.get("today") or {}).get("new_words_learned") or 0)
                 remaining_new = max(0, daily_new_limit - today_new)
+                raw_wc = body.get("word_count")
+                word_count = int(raw_wc) if raw_wc is not None and str(raw_wc).isdigit() else None
                 session = build_unified_session(
                     all_words=all_words,
-                    session_type=body.get("session_type", "smart_mix"),
+                    session_type=body.get("session_type", "learn_new"),
                     length=body.get("length", "standard"),
                     enabled_modes=body.get("enabled_modes"),
                     category=body.get("category", ""),
                     word_ids=body.get("word_ids"),
                     new_words_remaining=remaining_new,
+                    word_count=word_count,
                 )
                 self._send_json(session)
                 return
 
             if path == "/api/game/answer":
+                # Free-practice modes (weak_words, mastered_refresh) NEVER alter SRS or statistics!
+                if body.get("affects_progress") is False:
+                    self._send_json({"practice_only": True, "xp_earned": 0, "leveled_up_word": False})
+                    return
                 word_id = int(body.get("word_id", 0))
                 w = ctx.db.get_word(word_id, pid)
                 if not w:
@@ -429,6 +441,10 @@ def make_handler(ctx: AppContext):
                 return
 
             if path == "/api/game/session/finish":
+                ctx.db.clear_active_game(pid)
+                if body.get("affects_progress") is False:
+                    self._send_json({"practice_only": True, "newly_unlocked": [], "profile": ctx.db.get_profile(pid)})
+                    return
                 res = ctx.db.finish_game_session(pid, body)
                 self._send_json(res)
                 return
@@ -542,6 +558,11 @@ def make_handler(ctx: AppContext):
                 self._send_json({"word": updated})
                 return
 
+            if path == "/api/game/active":
+                ctx.db.save_active_game(pid, body)
+                self._send_json({"ok": True})
+                return
+
             if path == "/api/updates/config":
                 cfg = ctx.updater.save_config(body)
                 self._send_json(cfg)
@@ -558,6 +579,12 @@ def make_handler(ctx: AppContext):
         # ---------------- API DELETE ----------------
 
         def _handle_api_delete(self, path: str, query: dict[str, list[str]]) -> None:
+            pid = self._profile_id(query)
+            if path == "/api/game/active":
+                ctx.db.clear_active_game(pid)
+                self._send_json({"ok": True})
+                return
+
             if path.startswith("/api/words/"):
                 id_str = path.split("/")[-1]
                 if not id_str.isdigit():

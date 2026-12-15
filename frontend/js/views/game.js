@@ -1,7 +1,14 @@
 /**
  * Unified Multi-Format Learning Game Arena ("Арена Знань").
- * Combines 7+ distinct game formats into ONE seamless progressive Quest Run
- * actively rotating all 3 example sentences per word!
+ * - Main Modes (affect FSRS & stats):
+ *     1. 🌱 Вивчення нових слів (primary mode with selectable word count + full Smart-Mix mechanics + Boss!)
+ *     2. 🔄 Повторення вивчених слів (the ONLY review mode affecting learning statistics & FSRS!)
+ * - Alternative Mode (affects FSRS & stats):
+ *     3. 🌟 Розумний Мікс
+ * - Free Practice Modes (optional practice, DO NOT affect FSRS or statistics):
+ *     4. 🩺 Робота над помилками
+ *     5. 🏆 Бліц засвоєних
+ * - Full Persistent Pause / Auto-Resume stored in SQLite (survives tab switching AND full app restart!).
  */
 
 import { api } from '../api.js';
@@ -9,6 +16,14 @@ import { floatXp, launchConfetti, sfx, speakEnglish } from '../audio.js';
 import { esc, formatNextReview, GAME_MODE_NAMES, highlightWord, levenshtein } from '../utils.js';
 
 const ALL_MODES = ['choice', 'cloze', 'letter_forge', 'sentence_architect', 'audio_radar', 'spell_recall', 'speed_match'];
+
+const SESSION_TITLES = {
+  learn_new: '🌱 Вивчення нових слів',
+  review_due: '🔄 Повторення вивчених слів',
+  smart_mix: '🌟 Розумний Мікс',
+  weak_words: '🩺 Робота над помилками',
+  mastered_refresh: '🏆 Бліц засвоєних',
+};
 
 let activeKeyHandler = null;
 
@@ -22,9 +37,24 @@ export function cleanupGameListeners() {
 export async function renderGameView(container, app, launchParams = {}) {
   cleanupGameListeners();
 
-  // If invoked directly with a session request (e.g., from Dashboard CTA or Vocabulary single-word practice)
+  // 1. Direct auto-start launch (e.g. from Dashboard / Vocabulary / Weak Words)
   if (launchParams.autoStart) {
     await startQuest(container, app, launchParams);
+    return;
+  }
+
+  // 2. Auto-resume saved in-progress game unless user explicitly asked to view the Arena menu (showMenu: true)
+  let savedGame = app.state.activeGame;
+  if (savedGame === undefined) {
+    try {
+      savedGame = (await api.getActiveGame()).active_game || null;
+      app.setActiveGameState(savedGame);
+    } catch {
+      savedGame = null;
+    }
+  }
+  if (savedGame && savedGame.rounds?.length && savedGame.index < savedGame.rounds.length && !launchParams.showMenu) {
+    resumeSavedQuest(container, app, savedGame);
     return;
   }
 
@@ -32,91 +62,181 @@ export async function renderGameView(container, app, launchParams = {}) {
   const categories = app.state.categories || (await api.listCategories()).categories || [];
   const s = stats.summary || {};
 
-  let selectedLength = 'standard';
+  let newWordCount = Math.min(Math.max(4, Number(app.state.profile?.daily_new_limit || 6)), Math.max(4, s.new_words || 6), 12);
+  if (![4, 6, 8, 10, 12].includes(newWordCount)) newWordCount = 6;
+  let reviewLength = 'standard';
   let selectedCategory = '';
   let enabledModes = new Set(ALL_MODES);
 
   function renderLauncher() {
+    const hasSaved = Boolean(savedGame && savedGame.rounds?.length && savedGame.index < savedGame.rounds.length);
+    const savedTitle = hasSaved ? (SESSION_TITLES[savedGame.session?.session_type] || 'Ігрова сесія') : '';
+
     container.innerHTML = `
       <div class="page-header">
         <div>
           <h1 class="page-title">🎮 Ігрова Арена</h1>
-          <p class="page-subtitle">Усі 7 ігрових форматів об'єднані в одну динамічну пригоду з використанням 3 речень-прикладів кожного слова</p>
+          <p class="page-subtitle">Усі 7 ігрових форматів і фінальний Бос в одній пригоді · прогрес сесії автоматично зберігається</p>
         </div>
-        <div style="display:flex; gap:8px; align-items:center;">
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
           <span class="chip chip-amber">⚡ ${app.state.profile?.sparks ?? 0} Іскор</span>
           <span class="chip chip-rose">🔄 ${s.due_count ?? 0} до повторення</span>
+          <span class="chip chip-sky">🌱 ${s.new_words ?? 0} нових</span>
         </div>
       </div>
 
-      <div class="arena-launcher-grid">
-        <button class="mode-launch-card featured" data-session="smart_mix">
-          <div class="mode-launch-icon">🌟</div>
-          <div class="mode-launch-title">Розумний Мікс</div>
-          <div class="mode-launch-desc">Ідеальний баланс: повторення за розкладом + нові слова + речення + Бос-раунд наприкінці.</div>
-          <div style="margin-top:6px;"><span class="chip chip-accent">Рекомендовано</span></div>
-        </button>
+      ${hasSaved ? `
+        <div class="card" style="margin-bottom:20px; border-color:var(--emerald); background:linear-gradient(135deg, rgba(16,185,129,0.14), var(--bg-card));">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap;">
+            <div>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+                <span class="chip chip-emerald">⏸ Збережена гра</span>
+                <strong>${esc(savedTitle)}</strong>
+                ${savedGame.affectsProgress === false ? `<span class="chip">🛡️ Без впливу на статистику</span>` : ''}
+              </div>
+              <div style="font-size:13.5px; color:var(--text-secondary);">
+                Раунд <strong>${savedGame.index + 1} з ${savedGame.rounds.length}</strong> · Комбо x${Math.max(1, savedGame.combo || 0)} · Слів у сесії: ${savedGame.session?.word_count || 0}
+              </div>
+            </div>
+            <div style="display:flex; gap:8px;">
+              <button class="btn btn-emerald" id="btn-resume-saved">▶ Продовжити гру</button>
+              <button class="btn btn-ghost btn-sm" id="btn-discard-saved">✕ Скинути</button>
+            </div>
+          </div>
+        </div>
+      ` : ''}
 
-        <button class="mode-launch-card" data-session="review_due">
-          <div class="mode-launch-icon">🔄</div>
-          <div class="mode-launch-title">Повторення вивчених</div>
-          <div class="mode-launch-desc">Інтервальне повторення (SRS), щоб закріпити слова у довготривалій пам'яті назавжди.</div>
-          <div style="margin-top:6px;"><span class="chip ${s.due_count ? 'chip-rose' : 'chip-emerald'}">${s.due_count ? `${s.due_count} чекають зараз` : 'Все повторено · вільний режим'}</span></div>
-        </button>
-
-        <button class="mode-launch-card" data-session="learn_new">
-          <div class="mode-launch-icon">🌱</div>
-          <div class="mode-launch-title">Вивчення нових слів</div>
-          <div class="mode-launch-desc">Знайомство з новими словами, їхніми 3 прикладами та миттєве закріплення в іграх.</div>
-          <div style="margin-top:6px;"><span class="chip chip-sky">${s.new_words ?? 0} нових у словнику</span></div>
-        </button>
-
-        <button class="mode-launch-card" data-session="weak_words">
-          <div class="mode-launch-icon">🩺</div>
-          <div class="mode-launch-title">Робота над помилками</div>
-          <div class="mode-launch-desc">Прицільне тренування слів, де ти раніше помилявся, доки вони не стануть легкими.</div>
-          <div style="margin-top:6px;"><span class="chip chip-amber">${(stats.weak_words || []).length} складних слів</span></div>
-        </button>
-
-        <button class="mode-launch-card" data-session="mastered_refresh">
-          <div class="mode-launch-icon">🏆</div>
-          <div class="mode-launch-title">Бліц засвоєних</div>
-          <div class="mode-launch-desc">Освіжи пам'ять на вже засвоєних словах у підвищеній складності.</div>
-          <div style="margin-top:6px;"><span class="chip chip-emerald">${s.mastered_words ?? 0} засвоєних</span></div>
-        </button>
+      <!-- SECTION 1: MAIN MODES (Affect FSRS & Statistics) -->
+      <div style="margin-bottom:10px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+        <h2 style="font-size:15px; font-weight:700; color:var(--text);">⭐ Основні режими <span style="font-weight:500; color:var(--text-secondary); font-size:13px;">(впливають на прогрес FSRS і статистику)</span></h2>
       </div>
 
-      <div class="card">
-        <div class="card-title">
-          <span>⚙️ Налаштування єдиної ігрової сесії</span>
-          <span class="chip">Активно форматів: ${enabledModes.size} / ${ALL_MODES.length}</span>
-        </div>
+      <div class="grid-2" style="margin-bottom:20px;">
+        <!-- PRIMARY 1: Learn New Words with Word Count Selector & Full Unified Mechanics -->
+        <div class="mode-launch-card featured" style="cursor:default;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+            <div class="mode-launch-icon">🌱</div>
+            <span class="chip chip-accent">Основна гра · +FSRS</span>
+          </div>
+          <div class="mode-launch-title" style="font-size:19px;">Вивчення нових слів</div>
+          <div class="mode-launch-desc">
+            Знайомство з новими словами та 3 прикладами + усі 7 ігрових форматів і фінальний Бос-раунд! Після сесії слова переходять на вечірній повтор (+${Number(app.state.profile?.same_day_hours || 4)} год).
+          </div>
 
-        <div class="grid-2" style="margin-bottom:16px;">
-          <div>
-            <label class="label">Тривалість сесії</label>
-            <div style="display:flex; gap:8px; flex-wrap:wrap;">
-              ${[
-                ['quick', '⚡ Швидка (4 слова)'],
-                ['standard', '🎯 Стандарт (6 слів)'],
-                ['marathon', '🔥 Марафон (9 слів)'],
-              ].map(([id, lbl]) => `
-                <button class="chip chip-btn ${selectedLength === id ? 'chip-accent' : ''}" data-len="${id}">${lbl}</button>
+          <div style="margin:10px 0 6px;">
+            <label class="label" style="margin-bottom:6px;">Скільки нових слів вивчити за цю сесію:</label>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              ${[3, 4, 6, 8, 10, 12].map((cnt) => `
+                <button type="button" class="chip chip-btn ${newWordCount === cnt ? 'chip-accent' : ''}" data-new-cnt="${cnt}">${cnt} ${cnt <= 4 ? 'слова' : 'слів'}</button>
               `).join('')}
             </div>
           </div>
 
-          <div>
-            <label class="label">Тема / Категорія</label>
-            <select class="select" id="arena-cat-select">
-              <option value="">Усі теми словника</option>
-              ${categories.map((c) => `<option value="${esc(c.category)}" ${selectedCategory === c.category ? 'selected' : ''}>${esc(c.category)} (${c.total})</option>`).join('')}
-            </select>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:10px;">
+            <span class="chip chip-sky">Доступно нових: ${s.new_words ?? 0}</span>
+            <button type="button" class="btn btn-primary" id="btn-start-learn-new" ${(s.new_words ?? 0) === 0 ? 'disabled' : ''}>
+              🎮 Почати (${Math.min(newWordCount, Math.max(1, s.new_words || newWordCount))} слів) →
+            </button>
           </div>
         </div>
 
+        <!-- PRIMARY 2: Dedicated Review of Learned Words (ONLY review mode affecting progress!) -->
+        <div class="mode-launch-card featured" style="cursor:default; border-color:var(--emerald); background:linear-gradient(155deg, rgba(16,185,129,0.14), var(--bg-card));">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+            <div class="mode-launch-icon">🔄</div>
+            <span class="chip chip-emerald">Єдине залікове повторення · +FSRS</span>
+          </div>
+          <div class="mode-launch-title" style="font-size:19px;">Повторення вивчених слів</div>
+          <div class="mode-launch-desc">
+            Єдиний режим повторення, який оновлює графік FSRS, силу пам'яті (%) та статистику вивчення. Спочатку бере слова, яким настав час повтору!
+          </div>
+
+          <div style="margin:10px 0 6px;">
+            <label class="label" style="margin-bottom:6px;">Обсяг сесії повторення:</label>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              ${[
+                ['quick', '⚡ 4 слова'],
+                ['standard', '🎯 6 слів'],
+                ['marathon', '🔥 9 слів'],
+              ].map(([id, lbl]) => `
+                <button type="button" class="chip chip-btn ${reviewLength === id ? 'chip-emerald' : ''}" data-rev-len="${id}">${lbl}</button>
+              `).join('')}
+            </div>
+          </div>
+
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:10px;">
+            <span class="chip ${s.due_count ? 'chip-rose' : 'chip-emerald'}">${s.due_count ? `🔥 ${s.due_count} чекають зараз` : `Вивчено слів: ${s.learned_words ?? 0}`}</span>
+            <button type="button" class="btn btn-emerald" id="btn-start-review-due" ${(s.learned_words ?? 0) === 0 ? 'disabled' : ''}>
+              🔄 Повторити вивчені →
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- SECTION 2: ALTERNATIVE MODE (Smart Mix) -->
+      <div style="margin-bottom:10px;">
+        <h2 style="font-size:15px; font-weight:700; color:var(--text);">🔀 Альтернативний режим <span style="font-weight:500; color:var(--text-secondary); font-size:13px;">(впливає на прогрес FSRS і статистику)</span></h2>
+      </div>
+      <div class="card card-hover" style="margin-bottom:22px; display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; padding:18px 22px;">
+        <div style="display:flex; align-items:center; gap:14px; flex:1; min-width:240px;">
+          <div style="font-size:32px;">🌟</div>
+          <div>
+            <div style="font-weight:700; font-size:16px; display:flex; align-items:center; gap:8px;">
+              <span>Розумний Мікс</span>
+              <span class="chip">Альтернатива · +FSRS</span>
+            </div>
+            <div style="font-size:13px; color:var(--text-secondary); margin-top:3px;">
+              Автоматично змішує в одній сесії повторення за розкладом FSRS + нові слова + Бос-раунд.
+            </div>
+          </div>
+        </div>
+        <button class="btn btn-secondary" id="btn-start-smart-mix">🌟 Запустити Мікс →</button>
+      </div>
+
+      <!-- SECTION 3: FREE OPTIONAL PRACTICE (NO stats / FSRS impact!) -->
+      <div style="margin-bottom:10px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+        <h2 style="font-size:15px; font-weight:700; color:var(--text);">🛡️ Вільне тренування за бажанням <span style="font-weight:500; color:var(--text-secondary); font-size:13px;">(НЕ впливає на статистику, XP та прогрес FSRS)</span></h2>
+      </div>
+
+      <div class="grid-2" style="margin-bottom:22px;">
+        <button class="mode-launch-card" data-practice="weak_words">
+          <div style="display:flex; justify-content:space-between; align-items:center; width:100%;">
+            <div class="mode-launch-icon">🩺</div>
+            <span class="chip">🛡️ Без впливу на статистику</span>
+          </div>
+          <div class="mode-launch-title">Робота над помилками</div>
+          <div class="mode-launch-desc">Додаткове вільне тренування складних слів у будь-який момент — не змінює твій графік FSRS чи статистику.</div>
+          <div style="margin-top:6px;"><span class="chip chip-amber">${(stats.weak_words || []).length} складних слів</span></div>
+        </button>
+
+        <button class="mode-launch-card" data-practice="mastered_refresh">
+          <div style="display:flex; justify-content:space-between; align-items:center; width:100%;">
+            <div class="mode-launch-icon">🏆</div>
+            <span class="chip">🛡️ Без впливу на статистику</span>
+          </div>
+          <div class="mode-launch-title">Бліц засвоєних</div>
+          <div class="mode-launch-desc">Вільне повторення вже засвоєних слів для розминки — жодним чином не збиває статистику та інтервали.</div>
+          <div style="margin-top:6px;"><span class="chip chip-emerald">${s.mastered_words ?? 0} засвоєних</span></div>
+        </button>
+      </div>
+
+      <!-- Session Formats & Category Config -->
+      <div class="card">
+        <div class="card-title">
+          <span>⚙️ Тема та ігрові формати в сесії</span>
+          <span class="chip">Активно форматів: ${enabledModes.size} / ${ALL_MODES.length}</span>
+        </div>
+
+        <div style="margin-bottom:14px; max-width:360px;">
+          <label class="label">Тема / Категорія</label>
+          <select class="select" id="arena-cat-select">
+            <option value="">Усі теми словника</option>
+            ${categories.map((c) => `<option value="${esc(c.category)}" ${selectedCategory === c.category ? 'selected' : ''}>${esc(c.category)} (${c.total})</option>`).join('')}
+          </select>
+        </div>
+
         <div>
-          <label class="label">Ігрові формати, об'єднані в одній сесії (рекомендуємо залишити всі):</label>
+          <label class="label">Ігрові формати, об'єднані в сесії (використовуються і в «Вивченні нових», і в «Повторенні», і в «Міксі»):</label>
           <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
             ${ALL_MODES.map((m) => {
               const info = GAME_MODE_NAMES[m];
@@ -128,23 +248,76 @@ export async function renderGameView(container, app, launchParams = {}) {
       </div>
     `;
 
-    container.querySelectorAll('[data-session]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+    // Resume / discard saved game
+    container.querySelector('#btn-resume-saved')?.addEventListener('click', () => {
+      sfx.click();
+      resumeSavedQuest(container, app, savedGame);
+    });
+    container.querySelector('#btn-discard-saved')?.addEventListener('click', async () => {
+      sfx.click();
+      await api.clearActiveGame().catch(() => {});
+      savedGame = null;
+      app.setActiveGameState(null);
+      renderLauncher();
+    });
+
+    // Main 1: Learn New Words
+    container.querySelectorAll('[data-new-cnt]').forEach((b) => {
+      b.addEventListener('click', () => {
         sfx.click();
-        startQuest(container, app, {
-          session_type: btn.dataset.session,
-          length: selectedLength,
-          category: selectedCategory,
-          enabled_modes: Array.from(enabledModes),
-        });
+        newWordCount = Number(b.dataset.newCnt);
+        renderLauncher();
+      });
+    });
+    container.querySelector('#btn-start-learn-new')?.addEventListener('click', () => {
+      sfx.click();
+      startQuest(container, app, {
+        session_type: 'learn_new',
+        word_count: newWordCount,
+        category: selectedCategory,
+        enabled_modes: Array.from(enabledModes),
       });
     });
 
-    container.querySelectorAll('[data-len]').forEach((btn) => {
+    // Main 2: Review Due Learned Words
+    container.querySelectorAll('[data-rev-len]').forEach((b) => {
+      b.addEventListener('click', () => {
+        sfx.click();
+        reviewLength = b.dataset.revLen;
+        renderLauncher();
+      });
+    });
+    container.querySelector('#btn-start-review-due')?.addEventListener('click', () => {
+      sfx.click();
+      startQuest(container, app, {
+        session_type: 'review_due',
+        length: reviewLength,
+        category: selectedCategory,
+        enabled_modes: Array.from(enabledModes),
+      });
+    });
+
+    // Alternative: Smart Mix
+    container.querySelector('#btn-start-smart-mix')?.addEventListener('click', () => {
+      sfx.click();
+      startQuest(container, app, {
+        session_type: 'smart_mix',
+        length: reviewLength,
+        category: selectedCategory,
+        enabled_modes: Array.from(enabledModes),
+      });
+    });
+
+    // Free Practice Modes (NO progress/stats impact)
+    container.querySelectorAll('[data-practice]').forEach((btn) => {
       btn.addEventListener('click', () => {
         sfx.click();
-        selectedLength = btn.dataset.len;
-        renderLauncher();
+        startQuest(container, app, {
+          session_type: btn.dataset.practice,
+          length: reviewLength,
+          category: selectedCategory,
+          enabled_modes: Array.from(enabledModes),
+        });
       });
     });
 
@@ -173,15 +346,16 @@ async function startQuest(container, app, opts) {
   let session;
   try {
     session = await api.startGameSession({
-      session_type: opts.session_type || 'smart_mix',
+      session_type: opts.session_type || 'learn_new',
       length: opts.length || 'standard',
+      word_count: opts.word_count ?? undefined,
       enabled_modes: opts.enabled_modes || ALL_MODES,
       category: opts.category || '',
       word_ids: opts.word_ids || undefined,
     });
   } catch (err) {
     app.toast(err.message, 'err');
-    renderGameView(container, app, {});
+    renderGameView(container, app, { showMenu: true });
     return;
   }
 
@@ -189,18 +363,24 @@ async function startQuest(container, app, opts) {
     container.innerHTML = `
       <div class="card" style="text-align:center; padding:42px;">
         <div style="font-size:48px; margin-bottom:10px;">📚</div>
-        <h2>Недостатньо слів для старту</h2>
-        <p style="color:var(--text-secondary); margin:8px 0 20px;">Додай кілька слів або встанови тематичний набір у Словнику!</p>
-        <button class="btn btn-primary" id="btn-go-add">✨ Додати слово</button>
+        <h2>${esc(session.error || 'Недостатньо слів для старту')}</h2>
+        <p style="color:var(--text-secondary); margin:8px 0 20px;">Додай нові слова або встанови готовий тематичний набір у Словнику!</p>
+        <div style="display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
+          <button class="btn btn-primary" id="btn-go-add">✨ Додати слово</button>
+          <button class="btn btn-secondary" id="btn-back-arena">← Назад в Арену</button>
+        </div>
       </div>
     `;
     container.querySelector('#btn-go-add')?.addEventListener('click', () => app.navigate('add'));
+    container.querySelector('#btn-back-arena')?.addEventListener('click', () => renderGameView(container, app, { showMenu: true }));
     return;
   }
 
-  // Unified Session Runtime State
+  const affectsProgress = opts.affects_progress !== undefined ? Boolean(opts.affects_progress) : session.affects_progress !== false;
   const run = {
     session,
+    opts,
+    affectsProgress,
     rounds: [...session.rounds],
     index: 0,
     hearts: 5,
@@ -208,18 +388,82 @@ async function startQuest(container, app, opts) {
     combo: 0,
     maxCombo: 0,
     totalXp: 0,
-    sparksEarned: 15,
+    sparksEarned: affectsProgress ? 15 : 0,
     correctRounds: 0,
     gradedRounds: 0,
-    wordsLeveledUp: new Set(),
+    wordsLeveledUp: [],
     bossCleared: false,
-    results: [], // 'ok' | 'err' | 'seen'
-    startedAt: Date.now(),
-    roundStartedAt: Date.now(),
-    answered: false,
-    hintUsed: false,
-    requeuedWords: new Set(),
+    results: [],
+    elapsedSeconds: 0,
+    requeuedWords: [],
   };
+
+  runQuestLoop(container, app, run);
+}
+
+function resumeSavedQuest(container, app, saved) {
+  const run = {
+    session: saved.session,
+    opts: saved.opts || { session_type: saved.session?.session_type || 'learn_new' },
+    affectsProgress: saved.affectsProgress !== false,
+    rounds: Array.isArray(saved.rounds) ? [...saved.rounds] : [],
+    index: Number(saved.index || 0),
+    hearts: Number(saved.hearts ?? 5),
+    shieldMode: Boolean(saved.shieldMode),
+    combo: Number(saved.combo || 0),
+    maxCombo: Number(saved.maxCombo || 0),
+    totalXp: Number(saved.totalXp || 0),
+    sparksEarned: Number(saved.sparksEarned || 0),
+    correctRounds: Number(saved.correctRounds || 0),
+    gradedRounds: Number(saved.gradedRounds || 0),
+    wordsLeveledUp: Array.isArray(saved.wordsLeveledUp) ? [...saved.wordsLeveledUp] : [],
+    bossCleared: Boolean(saved.bossCleared),
+    results: Array.isArray(saved.results) ? [...saved.results] : [],
+    elapsedSeconds: Number(saved.elapsedSeconds || 0),
+    requeuedWords: Array.isArray(saved.requeuedWords) ? [...saved.requeuedWords] : [],
+  };
+  runQuestLoop(container, app, run);
+}
+
+function runQuestLoop(container, app, run) {
+  let segmentStartedAt = Date.now();
+  let roundStartedAt = Date.now();
+  let answered = false;
+  let hintUsed = false;
+
+  function snapshotState() {
+    const segSec = Math.max(0, Math.round((Date.now() - segmentStartedAt) / 1000));
+    return {
+      session: run.session,
+      opts: run.opts,
+      affectsProgress: run.affectsProgress,
+      rounds: run.rounds,
+      index: run.index,
+      hearts: run.hearts,
+      shieldMode: run.shieldMode,
+      combo: run.combo,
+      maxCombo: run.maxCombo,
+      totalXp: run.totalXp,
+      sparksEarned: run.sparksEarned,
+      correctRounds: run.correctRounds,
+      gradedRounds: run.gradedRounds,
+      wordsLeveledUp: run.wordsLeveledUp,
+      bossCleared: run.bossCleared,
+      results: run.results,
+      elapsedSeconds: run.elapsedSeconds + segSec,
+      requeuedWords: run.requeuedWords,
+    };
+  }
+
+  function persistProgress() {
+    if (run.index >= run.rounds.length) return;
+    const snap = snapshotState();
+    app.setActiveGameState(snap);
+    api.saveActiveGame(snap).catch(() => {});
+  }
+
+  // Persist right away on start/resume so even immediate navigation keeps this game!
+  persistProgress();
 
   function renderCurrentRound() {
     cleanupGameListeners();
@@ -229,9 +473,9 @@ async function startQuest(container, app, opts) {
     }
 
     const r = run.rounds[run.index];
-    run.roundStartedAt = Date.now();
-    run.answered = false;
-    run.hintUsed = false;
+    roundStartedAt = Date.now();
+    answered = false;
+    hintUsed = false;
 
     const pct = Math.round((run.index / run.rounds.length) * 100);
     const fever = run.combo >= 3;
@@ -251,19 +495,27 @@ async function startQuest(container, app, opts) {
     container.innerHTML = `
       <div class="game-stage">
         <div class="game-hud">
-          <button class="btn btn-ghost btn-sm" id="btn-quit-game">✕ Вийти</button>
+          <div style="display:flex; gap:6px;">
+            <button class="btn btn-secondary btn-sm" id="btn-pause-game" title="Зберегти гру і вийти в меню (можна додати нове слово і повернутися!)">⏸ Пауза</button>
+            <button class="btn btn-ghost btn-sm" id="btn-cancel-game" title="Завершити і скинути цю сесію">✕</button>
+          </div>
           <div class="game-progress-bar"><div class="game-progress-fill" style="width:${pct}%"></div></div>
           <span class="chip" style="font-variant-numeric:tabular-nums;">${run.index + 1} / ${run.rounds.length}</span>
           ${heartsHtml}
           <span class="combo-badge ${fever ? 'fever' : ''}">${fever ? '🔥 FEVER' : '⚡ Комбо'} x${Math.max(1, run.combo)}</span>
-          <span class="chip chip-amber">✨ +${run.totalXp} XP</span>
+          ${run.affectsProgress
+            ? `<span class="chip chip-amber">✨ +${run.totalXp} XP</span>`
+            : `<span class="chip chip-sky" title="Вільне тренування не змінює FSRS та статистику">🛡️ Тренування</span>`}
         </div>
 
         <div class="round-ribbon">${ribbonHtml}</div>
 
         <div class="game-card ${fever ? 'fever-mode' : ''}" id="game-card">
           <div class="mode-pill-header">
-            <span class="chip ${r.is_boss ? 'chip-rose' : 'chip-accent'}">${r.mode_meta?.icon || '🎮'} ${esc(r.mode_meta?.title || r.mode)}</span>
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <span class="chip ${r.is_boss ? 'chip-rose' : 'chip-accent'}">${r.mode_meta?.icon || '🎮'} ${esc(r.mode_meta?.title || r.mode)}</span>
+              ${!run.affectsProgress ? `<span class="chip" style="font-size:11px;">Без впливу на статистику</span>` : ''}
+            </div>
             <div style="display:flex; gap:6px; align-items:center;">
               ${r.cefr ? `<span class="chip">${esc(r.cefr)}</span>` : ''}
               ${r.part_of_speech ? `<span class="chip">${esc(r.part_of_speech)}</span>` : ''}
@@ -277,9 +529,19 @@ async function startQuest(container, app, opts) {
       </div>
     `;
 
-    container.querySelector('#btn-quit-game')?.addEventListener('click', () => {
+    container.querySelector('#btn-pause-game')?.addEventListener('click', () => {
       cleanupGameListeners();
-      renderGameView(container, app, {});
+      persistProgress();
+      app.toast('⏸ Гру збережено! Можеш перейти в будь-яке меню і повернутися пізніше.', 'info');
+      renderGameView(container, app, { showMenu: true });
+    });
+
+    container.querySelector('#btn-cancel-game')?.addEventListener('click', async () => {
+      if (!confirm('Скинути поточну незавершену гру?')) return;
+      cleanupGameListeners();
+      await api.clearActiveGame().catch(() => {});
+      app.setActiveGameState(null);
+      renderGameView(container, app, { showMenu: true });
     });
 
     const bodyEl = container.querySelector('#round-body');
@@ -294,9 +556,9 @@ async function startQuest(container, app, opts) {
   }
 
   async function gradeRound(r, isCorrect, extraMsg = '') {
-    if (run.answered) return;
-    run.answered = true;
-    const elapsed = Date.now() - run.roundStartedAt;
+    if (answered) return;
+    answered = true;
+    const elapsed = Date.now() - roundStartedAt;
     run.gradedRounds += 1;
 
     if (isCorrect) {
@@ -318,9 +580,8 @@ async function startQuest(container, app, opts) {
           app.toast('🛡️ Активовано Щит практики! Продовжуй вчитися без стресу.', 'info');
         }
       }
-      // Queue one gentle reinforcement retry before Boss if this word wasn't retried yet
-      if (r.word_id && !run.requeuedWords.has(r.word_id) && r.mode !== 'speed_match') {
-        run.requeuedWords.add(r.word_id);
+      if (r.word_id && !run.requeuedWords.includes(r.word_id) && r.mode !== 'speed_match') {
+        run.requeuedWords.push(r.word_id);
         const bossIdx = run.rounds.findIndex((x) => x.mode === 'speed_match');
         const retryCard = { ...r, round_id: `${r.round_id}_retry`, mode_meta: { ...r.mode_meta, title: `${r.mode_meta.title} (Закріплення)` } };
         if (bossIdx > run.index) run.rounds.splice(bossIdx, 0, retryCard);
@@ -328,23 +589,24 @@ async function startQuest(container, app, opts) {
       }
     }
 
-    let xpEarned = isCorrect ? 12 : 2;
+    let xpEarned = 0;
     let levelUpBadge = '';
     let nextRevBadge = '';
-    if (r.word_id) {
+    if (r.word_id && run.affectsProgress) {
       try {
         const res = await api.submitAnswer({
           word_id: r.word_id,
           game_mode: r.mode,
           is_correct: isCorrect,
           response_ms: elapsed,
-          hint_used: run.hintUsed,
+          hint_used: hintUsed,
           combo: Math.max(1, run.combo),
           example_index: r.example_index,
+          affects_progress: true,
         });
-        xpEarned = res.xp_earned ?? xpEarned;
-        if (res.leveled_up_word) {
-          run.wordsLeveledUp.add(r.word);
+        xpEarned = res.xp_earned ?? (isCorrect ? 12 : 2);
+        if (res.leveled_up_word && !run.wordsLeveledUp.includes(r.word)) {
+          run.wordsLeveledUp.push(r.word);
           levelUpBadge = `<span class="chip chip-emerald">⬆️ Рівень слова: ${res.new_mastery}/5</span>`;
         }
         if (res.srs?.next_review_at) {
@@ -358,9 +620,14 @@ async function startQuest(container, app, opts) {
     }
 
     run.totalXp += xpEarned;
-    if (isCorrect) floatXp(`+${xpEarned} XP`, window.innerWidth / 2, 130);
+    if (isCorrect && xpEarned > 0) floatXp(`+${xpEarned} XP`, window.innerWidth / 2, 130);
 
-    // Speak full sentence or word for auditory memory reinforcement
+    // Save state right after grading (advancing index in saved copy so resuming goes cleanly to next round!)
+    const nextSnap = snapshotState();
+    nextSnap.index = run.index + 1;
+    app.setActiveGameState(nextSnap);
+    api.saveActiveGame(nextSnap).catch(() => {});
+
     if (r.mode === 'cloze' || r.mode === 'sentence_architect') {
       speakEnglish(r.full_sentence || r.word);
     } else if (r.mode !== 'audio_radar') {
@@ -374,7 +641,9 @@ async function startQuest(container, app, opts) {
         <div style="flex:1;">
           <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
             <strong>${isCorrect ? '🎉 Чудово! Правильно!' : '💡 Майже! Запам\'ятаймо:'}</strong>
-            <span class="chip chip-amber">+${xpEarned} XP</span>
+            ${run.affectsProgress
+              ? `<span class="chip chip-amber">+${xpEarned} XP</span>`
+              : `<span class="chip">🛡️ Вільне тренування</span>`}
             ${levelUpBadge}
             ${nextRevBadge}
           </div>
@@ -413,17 +682,27 @@ async function startQuest(container, app, opts) {
   function advance() {
     sfx.click();
     run.index += 1;
+    if (run.index < run.rounds.length) {
+      persistProgress();
+    }
     renderCurrentRound();
   }
 
   async function usePowerup(cost, callback) {
+    // In free practice mode, hints are free!
+    if (!run.affectsProgress) {
+      sfx.powerup();
+      hintUsed = true;
+      callback();
+      return;
+    }
     const res = await api.spendPowerup(cost).catch(() => ({ ok: false }));
     if (!res.ok) {
       app.toast(`Недостатньо іскор (потрібно ⚡ ${cost})`, 'err');
       return;
     }
     sfx.powerup();
-    run.hintUsed = true;
+    hintUsed = true;
     if (app.state.profile) {
       app.state.profile.sparks = res.sparks;
       app.renderSidebarHud();
@@ -433,7 +712,7 @@ async function startQuest(container, app, opts) {
     callback();
   }
 
-  // ================= 1. DISCOVERY CARD (Brand-New Word + 3 Examples) =================
+  // ================= 1. DISCOVERY CARD =================
   function mountDiscovery(el, r) {
     speakEnglish(r.word, { audioUrl: r.audio_url });
     const examples = (r.examples || []).slice(0, 3);
@@ -516,8 +795,8 @@ async function startQuest(container, app, opts) {
       </div>
 
       <div class="powerup-bar">
-        <button class="btn btn-ghost btn-sm" id="pw-5050">✂️ 50/50 (⚡ 15)</button>
-        ${r.example ? `<button class="btn btn-ghost btn-sm" id="pw-ctx">📖 Підказка-контекст (⚡ 10)</button>` : ''}
+        <button class="btn btn-ghost btn-sm" id="pw-5050">✂️ 50/50 ${run.affectsProgress ? '(⚡ 15)' : '(безкоштовно)'}</button>
+        ${r.example ? `<button class="btn btn-ghost btn-sm" id="pw-ctx">📖 Підказка-контекст ${run.affectsProgress ? '(⚡ 10)' : ''}</button>` : ''}
       </div>
       <div id="choice-ctx-hint" style="margin-top:10px;"></div>
     `;
@@ -525,7 +804,7 @@ async function startQuest(container, app, opts) {
     el.querySelector('#ch-say')?.addEventListener('click', () => speakEnglish(r.word, { audioUrl: r.audio_url }));
 
     function pick(idx) {
-      if (run.answered) return;
+      if (answered) return;
       const btns = el.querySelectorAll('.option-btn');
       const opt = r.options[idx];
       if (!opt || btns[idx].classList.contains('eliminated')) return;
@@ -540,7 +819,7 @@ async function startQuest(container, app, opts) {
     el.querySelectorAll('.option-btn').forEach((b) => b.addEventListener('click', () => pick(Number(b.dataset.idx))));
 
     el.querySelector('#pw-5050')?.addEventListener('click', (e) => {
-      if (run.answered) return;
+      if (answered) return;
       usePowerup(15, () => {
         e.target.disabled = true;
         const wrongIdxs = r.options.map((o, i) => (o.is_correct ? -1 : i)).filter((i) => i >= 0);
@@ -549,7 +828,7 @@ async function startQuest(container, app, opts) {
     });
 
     el.querySelector('#pw-ctx')?.addEventListener('click', (e) => {
-      if (run.answered || !r.example) return;
+      if (answered || !r.example) return;
       usePowerup(10, () => {
         e.target.disabled = true;
         const masked = r.example.en.replace(new RegExp(r.word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '_____');
@@ -558,13 +837,12 @@ async function startQuest(container, app, opts) {
     });
 
     activeKeyHandler = (e) => {
-      if (run.answered) return;
-      if (['1', '2', '3', '4'].includes(e.key)) pick(Number(e.key) - 1);
+      if (!answered && ['1', '2', '3', '4'].includes(e.key)) pick(Number(e.key) - 1);
     };
     window.addEventListener('keydown', activeKeyHandler);
   }
 
-  // ================= 3. CONTEXT CLOZE (Using the 3 Example Sentences!) =================
+  // ================= 3. CONTEXT CLOZE =================
   function mountCloze(el, r) {
     const formattedSentence = esc(r.masked_sentence).replace('_____', '<span class="cloze-blank" id="cloze-blank-slot">_____</span>');
     const isTyping = r.input_style === 'type';
@@ -582,8 +860,8 @@ async function startQuest(container, app, opts) {
           <button class="btn btn-primary" type="submit">Перевірити</button>
         </form>
         <div class="powerup-bar">
-          <button class="btn btn-ghost btn-sm" id="pw-first-letter">💡 Перші літери (⚡ 10)</button>
-          <button class="btn btn-ghost btn-sm" id="pw-switch-opts">🎛️ Показати варіанти (⚡ 15)</button>
+          <button class="btn btn-ghost btn-sm" id="pw-first-letter">💡 Перші літери ${run.affectsProgress ? '(⚡ 10)' : ''}</button>
+          <button class="btn btn-ghost btn-sm" id="pw-switch-opts">🎛️ Показати варіанти ${run.affectsProgress ? '(⚡ 15)' : ''}</button>
         </div>
       ` : `
         <div class="options-grid">
@@ -595,8 +873,8 @@ async function startQuest(container, app, opts) {
           `).join('')}
         </div>
         <div class="powerup-bar">
-          <button class="btn btn-ghost btn-sm" id="pw-cloze-5050">✂️ 50/50 (⚡ 15)</button>
-          <button class="btn btn-ghost btn-sm" id="pw-cloze-say">🔊 Підказка-вимова (⚡ 10)</button>
+          <button class="btn btn-ghost btn-sm" id="pw-cloze-5050">✂️ 50/50 ${run.affectsProgress ? '(⚡ 15)' : ''}</button>
+          <button class="btn btn-ghost btn-sm" id="pw-cloze-say">🔊 Підказка-вимова ${run.affectsProgress ? '(⚡ 10)' : ''}</button>
         </div>
       `}
     `;
@@ -606,7 +884,7 @@ async function startQuest(container, app, opts) {
       inp?.focus();
       el.querySelector('#cloze-form')?.addEventListener('submit', (e) => {
         e.preventDefault();
-        if (run.answered) return;
+        if (answered) return;
         const val = (inp.value || '').trim().toLowerCase();
         if (!val) return;
         const ok = (r.accepted_answers || [r.word.toLowerCase()]).includes(val);
@@ -633,7 +911,7 @@ async function startQuest(container, app, opts) {
       });
     } else {
       function pick(idx) {
-        if (run.answered) return;
+        if (answered) return;
         const btns = el.querySelectorAll('.option-btn');
         const opt = r.options[idx];
         if (!opt || btns[idx].classList.contains('eliminated')) return;
@@ -658,16 +936,16 @@ async function startQuest(container, app, opts) {
         usePowerup(10, () => speakEnglish(r.word, { audioUrl: r.audio_url }));
       });
       activeKeyHandler = (e) => {
-        if (!run.answered && ['1', '2', '3', '4'].includes(e.key)) pick(Number(e.key) - 1);
+        if (!answered && ['1', '2', '3', '4'].includes(e.key)) pick(Number(e.key) - 1);
       };
       window.addEventListener('keydown', activeKeyHandler);
     }
   }
 
-  // ================= 4. LETTER FORGE (Interactive Tile Anagram) =================
+  // ================= 4. LETTER FORGE =================
   function mountLetterForge(el, r) {
     const targetLetters = r.target_no_spaces.split('');
-    const placed = new Array(targetLetters.length).fill(null); // stores tile idx
+    const placed = new Array(targetLetters.length).fill(null);
 
     function renderForge() {
       let slotCursor = 0;
@@ -698,18 +976,16 @@ async function startQuest(container, app, opts) {
 
         <div class="powerup-bar">
           <button class="btn btn-ghost btn-sm" id="forge-clear">↺ Очистити</button>
-          <button class="btn btn-ghost btn-sm" id="forge-hint">💡 Відкрити літеру (⚡ 10)</button>
+          <button class="btn btn-ghost btn-sm" id="forge-hint">💡 Відкрити літеру ${run.affectsProgress ? '(⚡ 10)' : ''}</button>
           <button class="btn btn-ghost btn-sm" id="forge-say">🔊 Вимова</button>
           <button class="btn btn-primary btn-sm" id="forge-check" ${placed.includes(null) ? 'disabled' : ''}>Перевірити ✓</button>
         </div>
       `;
 
-      el.querySelectorAll('[data-tile]').forEach((btn) => {
-        btn.addEventListener('click', () => placeTile(Number(btn.dataset.tile)));
-      });
+      el.querySelectorAll('[data-tile]').forEach((btn) => btn.addEventListener('click', () => placeTile(Number(btn.dataset.tile))));
       el.querySelectorAll('[data-slot]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          if (run.answered) return;
+          if (answered) return;
           const pos = Number(btn.dataset.slot);
           if (placed[pos] !== null) {
             sfx.click();
@@ -719,14 +995,14 @@ async function startQuest(container, app, opts) {
         });
       });
       el.querySelector('#forge-clear')?.addEventListener('click', () => {
-        if (run.answered) return;
+        if (answered) return;
         placed.fill(null);
         renderForge();
       });
       el.querySelector('#forge-say')?.addEventListener('click', () => speakEnglish(r.word, { audioUrl: r.audio_url }));
       el.querySelector('#forge-check')?.addEventListener('click', checkForge);
       el.querySelector('#forge-hint')?.addEventListener('click', () => {
-        if (run.answered) return;
+        if (answered) return;
         const emptyIdx = placed.findIndex((p, i) => p === null || r.tiles.find((t) => t.idx === p)?.char.toLowerCase() !== targetLetters[i].toLowerCase());
         if (emptyIdx < 0) return;
         usePowerup(10, () => {
@@ -734,7 +1010,6 @@ async function startQuest(container, app, opts) {
           const used = new Set(placed.filter((x) => x !== null));
           let matchTile = r.tiles.find((t) => !used.has(t.idx) && t.char.toLowerCase() === wanted);
           if (!matchTile) {
-            // Free tile if placed in wrong slot
             const wrongPos = placed.findIndex((tid, pIdx) => tid !== null && pIdx !== emptyIdx && r.tiles.find((t) => t.idx === tid)?.char.toLowerCase() === wanted && targetLetters[pIdx].toLowerCase() !== wanted);
             if (wrongPos >= 0) {
               matchTile = r.tiles.find((t) => t.idx === placed[wrongPos]);
@@ -751,7 +1026,7 @@ async function startQuest(container, app, opts) {
     }
 
     function placeTile(tileIdx) {
-      if (run.answered) return;
+      if (answered) return;
       const nextSlot = placed.indexOf(null);
       if (nextSlot < 0) return;
       sfx.click();
@@ -761,7 +1036,7 @@ async function startQuest(container, app, opts) {
     }
 
     function checkForge() {
-      if (run.answered || placed.includes(null)) return;
+      if (answered || placed.includes(null)) return;
       const built = placed.map((tid) => r.tiles.find((t) => t.idx === tid)?.char || '').join('');
       const ok = built.toLowerCase() === r.target_no_spaces.toLowerCase();
       el.querySelectorAll('.letter-slot').forEach((s) => s.classList.add(ok ? 'correct' : 'wrong'));
@@ -769,7 +1044,7 @@ async function startQuest(container, app, opts) {
     }
 
     activeKeyHandler = (e) => {
-      if (run.answered) return;
+      if (answered) return;
       if (e.key === 'Backspace') {
         e.preventDefault();
         for (let i = placed.length - 1; i >= 0; i--) {
@@ -794,9 +1069,9 @@ async function startQuest(container, app, opts) {
     renderForge();
   }
 
-  // ================= 5. SENTENCE ARCHITECT (Using the 3 Example Sentences!) =================
+  // ================= 5. SENTENCE ARCHITECT =================
   function mountSentenceArchitect(el, r) {
-    const selected = []; // list of shuffled idx
+    const selected = [];
 
     function renderBuilder() {
       const usedSet = new Set(selected);
@@ -822,15 +1097,15 @@ async function startQuest(container, app, opts) {
 
         <div class="powerup-bar">
           <button class="btn btn-ghost btn-sm" id="sa-clear">↺ Скинути</button>
-          <button class="btn btn-ghost btn-sm" id="sa-hint">💡 Наступне слово (⚡ 10)</button>
-          <button class="btn btn-ghost btn-sm" id="sa-listen">🎧 Послухати речення (⚡ 15)</button>
+          <button class="btn btn-ghost btn-sm" id="sa-hint">💡 Наступне слово ${run.affectsProgress ? '(⚡ 10)' : ''}</button>
+          <button class="btn btn-ghost btn-sm" id="sa-listen">🎧 Послухати речення ${run.affectsProgress ? '(⚡ 15)' : ''}</button>
           <button class="btn btn-primary btn-sm" id="sa-check" ${selected.length !== r.expected_tokens.length ? 'disabled' : ''}>Перевірити речення ✓</button>
         </div>
       `;
 
       el.querySelectorAll('[data-add]').forEach((b) => {
         b.addEventListener('click', () => {
-          if (run.answered) return;
+          if (answered) return;
           sfx.click();
           selected.push(Number(b.dataset.add));
           renderBuilder();
@@ -838,21 +1113,20 @@ async function startQuest(container, app, opts) {
       });
       el.querySelectorAll('[data-remove]').forEach((b) => {
         b.addEventListener('click', () => {
-          if (run.answered) return;
+          if (answered) return;
           sfx.click();
           selected.splice(Number(b.dataset.remove), 1);
           renderBuilder();
         });
       });
       el.querySelector('#sa-clear')?.addEventListener('click', () => {
-        if (run.answered) return;
+        if (answered) return;
         selected.length = 0;
         renderBuilder();
       });
       el.querySelector('#sa-hint')?.addEventListener('click', () => {
-        if (run.answered) return;
+        if (answered) return;
         usePowerup(10, () => {
-          // Find first position that isn't right yet
           let fixPos = selected.length;
           for (let i = 0; i < selected.length; i++) {
             const tok = r.shuffled_tokens.find((t) => t.idx === selected[i]);
@@ -878,7 +1152,7 @@ async function startQuest(container, app, opts) {
     }
 
     function checkSentence() {
-      if (run.answered) return;
+      if (answered) return;
       const built = selected.map((idx) => r.shuffled_tokens.find((t) => t.idx === idx)?.text).join(' ');
       const expected = r.expected_tokens.join(' ');
       const ok = built.trim().toLowerCase() === expected.trim().toLowerCase();
@@ -886,7 +1160,7 @@ async function startQuest(container, app, opts) {
     }
 
     activeKeyHandler = (e) => {
-      if (run.answered) return;
+      if (answered) return;
       if (e.key === 'Backspace' && selected.length > 0) {
         e.preventDefault();
         selected.pop();
@@ -900,7 +1174,7 @@ async function startQuest(container, app, opts) {
     renderBuilder();
   }
 
-  // ================= 6. AUDIO RADAR (Word or Full Example Sentence Listening!) =================
+  // ================= 6. AUDIO RADAR =================
   function mountAudioRadar(el, r) {
     el.innerHTML = `
       <div class="game-prompt-sub">${esc(r.prompt_sub)}</div>
@@ -938,7 +1212,7 @@ async function startQuest(container, app, opts) {
     setTimeout(() => playAudio(false), 180);
 
     function pick(idx) {
-      if (run.answered) return;
+      if (answered) return;
       const opt = r.options[idx];
       if (!opt) return;
       el.querySelectorAll('.option-btn').forEach((b, i) => {
@@ -951,7 +1225,7 @@ async function startQuest(container, app, opts) {
 
     el.querySelectorAll('.option-btn').forEach((b) => b.addEventListener('click', () => pick(Number(b.dataset.idx))));
     activeKeyHandler = (e) => {
-      if (run.answered) return;
+      if (answered) return;
       if (['1', '2', '3', '4'].includes(e.key)) pick(Number(e.key) - 1);
       else if (e.code === 'Space') {
         e.preventDefault();
@@ -961,7 +1235,7 @@ async function startQuest(container, app, opts) {
     window.addEventListener('keydown', activeKeyHandler);
   }
 
-  // ================= 7. SPELL RECALL (Pure Active Typing with Smart Typo Check) =================
+  // ================= 7. SPELL RECALL =================
   function mountSpellRecall(el, r) {
     let typoRetryUsed = false;
     el.innerHTML = `
@@ -981,8 +1255,8 @@ async function startQuest(container, app, opts) {
       <div id="spell-typo-warn" style="text-align:center; margin-top:10px;"></div>
 
       <div class="powerup-bar">
-        <button class="btn btn-ghost btn-sm" id="sp-hint-len">💡 Перші літери (⚡ 10)</button>
-        <button class="btn btn-ghost btn-sm" id="sp-say">🎧 Озвучити слово (⚡ 10)</button>
+        <button class="btn btn-ghost btn-sm" id="sp-hint-len">💡 Перші літери ${run.affectsProgress ? '(⚡ 10)' : ''}</button>
+        <button class="btn btn-ghost btn-sm" id="sp-say">🎧 Озвучити слово ${run.affectsProgress ? '(⚡ 10)' : ''}</button>
       </div>
     `;
 
@@ -991,7 +1265,7 @@ async function startQuest(container, app, opts) {
 
     el.querySelector('#spell-form')?.addEventListener('submit', (e) => {
       e.preventDefault();
-      if (run.answered) return;
+      if (answered) return;
       const val = (inp.value || '').trim().toLowerCase();
       if (!val) return;
       const accepted = r.accepted_answers || [r.expected.toLowerCase()];
@@ -1000,7 +1274,6 @@ async function startQuest(container, app, opts) {
         gradeRound(r, true);
         return;
       }
-      // Smart 1-letter typo warning (allows 1 immediate retry!)
       const minDist = Math.min(...accepted.map((a) => levenshtein(val, a)));
       if (minDist === 1 && !typoRetryUsed && val.length >= 4) {
         typoRetryUsed = true;
@@ -1029,7 +1302,6 @@ async function startQuest(container, app, opts) {
   function mountSpeedMatchBoss(el, r) {
     const leftItems = r.pairs.map((p, i) => ({ idx: i, word_id: p.word_id, text: p.left, sub: p.left_sub, exIdx: p.example_index }));
     const rightItems = r.pairs.map((p, i) => ({ idx: i, word_id: p.word_id, text: p.right, sub: p.right_sub }));
-    // Shuffle right column independently
     for (let i = rightItems.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [rightItems[i], rightItems[j]] = [rightItems[j], rightItems[i]];
@@ -1108,17 +1380,21 @@ async function startQuest(container, app, opts) {
         run.maxCombo = Math.max(run.maxCombo, run.combo);
         sfx.correct(run.combo);
         speakEnglish(item?.text || '');
-        api.submitAnswer({
-          word_id: wid,
-          game_mode: 'speed_match',
-          is_correct: true,
-          response_ms: 2200,
-          combo: run.combo,
-          example_index: item?.exIdx,
-        }).then((res) => {
-          run.totalXp += res.xp_earned || 15;
-          if (res.profile) app.updateProfileState(res.profile);
-        }).catch(() => {});
+
+        if (run.affectsProgress) {
+          api.submitAnswer({
+            word_id: wid,
+            game_mode: 'speed_match',
+            is_correct: true,
+            response_ms: 2200,
+            combo: run.combo,
+            example_index: item?.exIdx,
+            affects_progress: true,
+          }).then((res) => {
+            run.totalXp += res.xp_earned || 15;
+            if (res.profile) app.updateProfileState(res.profile);
+          }).catch(() => {});
+        }
 
         renderMatrix();
 
@@ -1127,15 +1403,17 @@ async function startQuest(container, app, opts) {
           run.gradedRounds += 1;
           run.correctRounds += 1;
           run.results[run.index] = 'ok';
-          run.totalXp += 60;
-          run.sparksEarned += 25;
+          if (run.affectsProgress) {
+            run.totalXp += 60;
+            run.sparksEarned += 25;
+          }
           sfx.victory();
           launchConfetti(90);
           const fbEl = container.querySelector('#round-feedback');
           fbEl.innerHTML = `
             <div class="feedback-banner ok">
               <div>
-                <strong>⚔️ БОС ПЕРЕМОЖЕНИЙ! +60 XP · +25 Іскор!</strong>
+                <strong>⚔️ БОС ПЕРЕМОЖЕНИЙ! ${run.affectsProgress ? '+60 XP · +25 Іскор!' : 'Чудова розминка!'}</strong>
                 <div style="font-size:13.5px; color:var(--text-secondary); margin-top:4px;">Усі ${r.pairs.length} пар з'єднано ${mistakes === 0 ? 'без жодної помилки!' : `(помилок: ${mistakes})`}</div>
               </div>
               <button class="btn btn-emerald" id="btn-finish-boss">Завершити сесію 🏆</button>
@@ -1163,9 +1441,10 @@ async function startQuest(container, app, opts) {
   // ================= SESSION VICTORY SUMMARY =================
   async function finishRun() {
     cleanupGameListeners();
-    const durationSec = Math.max(5, Math.round((Date.now() - run.startedAt) / 1000));
+    const segSec = Math.max(1, Math.round((Date.now() - segmentStartedAt) / 1000));
+    const durationSec = Math.max(5, run.elapsedSeconds + segSec);
     const acc = run.gradedRounds ? Math.round((run.correctRounds / run.gradedRounds) * 100) : 100;
-    const bonusXp = acc === 100 && run.gradedRounds >= 5 ? 50 : 20;
+    const bonusXp = run.affectsProgress ? (acc === 100 && run.gradedRounds >= 5 ? 50 : 20) : 0;
     run.totalXp += bonusXp;
 
     sfx.victory();
@@ -1174,18 +1453,20 @@ async function startQuest(container, app, opts) {
     let finishData = { newly_unlocked: [] };
     try {
       finishData = await api.finishGameSession({
-        session_type: session.session_type,
+        session_type: run.session.session_type,
+        affects_progress: run.affectsProgress,
         total_rounds: run.gradedRounds,
         correct_rounds: run.correctRounds,
         max_combo: run.maxCombo,
         total_xp: run.totalXp,
         bonus_xp: bonusXp,
         sparks_earned: run.sparksEarned,
-        words_practiced: session.word_count,
-        words_leveled_up: run.wordsLeveledUp.size,
+        words_practiced: run.session.word_count,
+        words_leveled_up: run.wordsLeveledUp.length,
         boss_cleared: run.bossCleared,
         duration_seconds: durationSec,
       });
+      app.setActiveGameState(null);
       if (finishData.profile) app.updateProfileState(finishData.profile);
       await app.refreshBootstrap(true);
     } catch (e) {
@@ -1200,16 +1481,20 @@ async function startQuest(container, app, opts) {
       <div class="game-stage">
         <div class="card" style="text-align:center; padding:34px 28px;">
           <div style="font-size:56px; margin-bottom:8px;">${acc >= 90 ? '🏆' : acc >= 70 ? '🌟' : '💪'}</div>
-          <h1 class="page-title">Сесію завершено!</h1>
+          <h1 class="page-title">${run.affectsProgress ? 'Сесію завершено!' : 'Вільне тренування завершено!'}</h1>
           <p class="page-subtitle" style="margin-bottom:24px;">
-            ${acc === 100 ? 'Бездоганна гра! 100% точності!' : 'Чудова робота! Кожна сесія робить твою англійську сильнішою.'}
+            ${!run.affectsProgress
+              ? '🛡️ Це було вільне тренування за бажанням — твоя статистика та графік повторень FSRS залишились незмінними.'
+              : acc === 100
+              ? 'Бездоганна гра! 100% точності!'
+              : 'Чудова робота! Кожна сесія робить твою англійську сильнішою.'}
           </p>
 
           <div class="grid-4" style="margin-bottom:22px;">
             <div class="kpi-card" style="text-align:center;">
-              <div class="kpi-top" style="justify-content:center;">Досвід</div>
-              <div class="kpi-val" style="color:var(--amber);">+${run.totalXp} XP</div>
-              <div class="kpi-sub">Бонус: +${bonusXp} XP</div>
+              <div class="kpi-top" style="justify-content:center;">${run.affectsProgress ? 'Досвід' : 'Режим'}</div>
+              <div class="kpi-val" style="color:var(--amber);">${run.affectsProgress ? `+${run.totalXp} XP` : '🛡️ Вільний'}</div>
+              <div class="kpi-sub">${run.affectsProgress ? `Бонус: +${bonusXp} XP` : 'Без впливу на FSRS'}</div>
             </div>
             <div class="kpi-card" style="text-align:center;">
               <div class="kpi-top" style="justify-content:center;">Точність</div>
@@ -1222,17 +1507,17 @@ async function startQuest(container, app, opts) {
               <div class="kpi-sub">${run.bossCleared ? 'Бос пройдений!' : 'Чудовий ритм'}</div>
             </div>
             <div class="kpi-card" style="text-align:center;">
-              <div class="kpi-top" style="justify-content:center;">Час та Іскри</div>
-              <div class="kpi-val">⚡ +${run.sparksEarned}</div>
-              <div class="kpi-sub">⏱ ${timeLabel}</div>
+              <div class="kpi-top" style="justify-content:center;">${run.affectsProgress ? 'Час та Іскри' : 'Час'}</div>
+              <div class="kpi-val">${run.affectsProgress ? `⚡ +${run.sparksEarned}` : `⏱ ${timeLabel}`}</div>
+              <div class="kpi-sub">${run.affectsProgress ? `⏱ ${timeLabel}` : `Слів: ${run.session.word_count}`}</div>
             </div>
           </div>
 
-          ${run.wordsLeveledUp.size > 0 ? `
+          ${run.affectsProgress && run.wordsLeveledUp.length > 0 ? `
             <div style="margin-bottom:18px;">
               <div class="label">⬆️ Слова, що підвищили рівень знання:</div>
               <div style="display:flex; justify-content:center; gap:8px; flex-wrap:wrap; margin-top:6px;">
-                ${Array.from(run.wordsLeveledUp).map((w) => `<span class="chip chip-emerald">✨ ${esc(w)}</span>`).join('')}
+                ${run.wordsLeveledUp.map((w) => `<span class="chip chip-emerald">✨ ${esc(w)}</span>`).join('')}
               </div>
             </div>
           ` : ''}
@@ -1248,15 +1533,15 @@ async function startQuest(container, app, opts) {
 
           <div style="display:flex; justify-content:center; gap:12px; flex-wrap:wrap; margin-top:10px;">
             <button class="btn btn-primary btn-lg" id="btn-play-again">🎮 Зіграти ще раз</button>
-            <button class="btn btn-secondary btn-lg" id="btn-go-stats">📊 Статистика</button>
+            <button class="btn btn-secondary btn-lg" id="btn-arena-menu">📋 Всі режими</button>
             <button class="btn btn-ghost btn-lg" id="btn-go-home">🏠 На головну</button>
           </div>
         </div>
       </div>
     `;
 
-    container.querySelector('#btn-play-again')?.addEventListener('click', () => startQuest(container, app, opts));
-    container.querySelector('#btn-go-stats')?.addEventListener('click', () => app.navigate('stats'));
+    container.querySelector('#btn-play-again')?.addEventListener('click', () => startQuest(container, app, run.opts));
+    container.querySelector('#btn-arena-menu')?.addEventListener('click', () => renderGameView(container, app, { showMenu: true }));
     container.querySelector('#btn-go-home')?.addEventListener('click', () => app.navigate('dashboard'));
   }
 
