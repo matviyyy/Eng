@@ -1,0 +1,20 @@
+# User data & SQLite databases (never commit personal learning progress!)
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Local release zip bundles
+releases/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

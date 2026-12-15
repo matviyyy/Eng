@@ -1,0 +1,1528 @@
+"""SQLite persistence layer with multi-profile support, shared/personal decks, SRS logs, and analytics."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from backend.seed_data import STARTER_WORDS, THEMED_PACKS
+
+
+ACHIEVEMENT_DEFS: list[dict[str, Any]] = [
+    {"id": "first_step", "title": "Перший крок", "desc": "Заверши свою першу ігрову сесію", "icon": "🚀", "xp": 50},
+    {"id": "word_collector_5", "title": "Збирач слів", "desc": "Додай 5 власних слів до словника", "icon": "📝", "xp": 75},
+    {"id": "word_collector_25", "title": "Архітектор лексикону", "desc": "Додай 25 власних слів до словника", "icon": "📚", "xp": 200},
+    {"id": "master_5", "title": "Впевнений старт", "desc": "Засвой 5 слів до рівня Майстер", "icon": "🌟", "xp": 100},
+    {"id": "master_20", "title": "Знавець слів", "desc": "Засвой 20 слів до рівня Майстер", "icon": "🏆", "xp": 250},
+    {"id": "master_50", "title": "Поліглот", "desc": "Засвой 50 слів до рівня Майстер", "icon": "👑", "xp": 500},
+    {"id": "streak_3", "title": "Іскра звички", "desc": "Займайся 3 дні поспіль", "icon": "🔥", "xp": 80},
+    {"id": "streak_7", "title": "Тиждень без зупинок", "desc": "Займайся 7 днів поспіль", "icon": "⚡", "xp": 200},
+    {"id": "streak_30", "title": "Залізна дисципліна", "desc": "Займайся 30 днів поспіль", "icon": "💎", "xp": 600},
+    {"id": "perfect_session", "title": "Бездоганний раунд", "desc": "Пройди сесію зі 100% точністю (від 6 раундів)", "icon": "🎯", "xp": 120},
+    {"id": "combo_10", "title": "Вогняне комбо", "desc": "Збери серію з 10 правильних відповідей поспіль", "icon": "💥", "xp": 120},
+    {"id": "boss_slayer", "title": "Переможець Боса", "desc": "Пройди фінальний раунд Матриці Пар у сесії", "icon": "⚔️", "xp": 100},
+    {"id": "context_pro", "title": "Майстер контексту", "desc": "Дай 25 правильних відповідей у реченнях-прикладах", "icon": "🧩", "xp": 150},
+    {"id": "sonic_ear", "title": "Музичний слух", "desc": "Дай 15 правильних відповідей в Аудіо-Радарі", "icon": "🎧", "xp": 150},
+    {"id": "xp_1000", "title": "Тисяча досвіду", "desc": "Набери 1 000 XP у своєму профілі", "icon": "✨", "xp": 100},
+    {"id": "duo_sync", "title": "Разом сильніші", "desc": "Обидва профілі позаймалися в один день", "icon": "💑", "xp": 150},
+]
+
+LEVEL_RANKS: list[tuple[int, str]] = [
+    (1, "Новачок"),
+    (3, "Дослідник"),
+    (6, "Мандрівник слів"),
+    (10, "Знавець"),
+    (15, "Майстер контексту"),
+    (22, "Мовний стратег"),
+    (30, "Поліглот"),
+    (45, "Легенда англійської"),
+]
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def local_today_str() -> str:
+    return date.today().isoformat()
+
+
+def calc_level_info(xp: int) -> dict[str, Any]:
+    """Progressive RPG-like level calculation."""
+    xp = max(0, int(xp or 0))
+    level = 1
+    needed = 120
+    spent = 0
+    while xp >= spent + needed:
+        spent += needed
+        level += 1
+        needed = int(120 + (level - 1) * 55 + ((level - 1) ** 1.35) * 18)
+    in_level = xp - spent
+    rank = LEVEL_RANKS[0][1]
+    for min_lvl, title in LEVEL_RANKS:
+        if level >= min_lvl:
+            rank = title
+    return {
+        "level": level,
+        "rank": rank,
+        "xp": xp,
+        "current_level_xp": in_level,
+        "next_level_xp": needed,
+        "progress_pct": round(min(100.0, (in_level / max(1, needed)) * 100), 1),
+    }
+
+
+class Database:
+    """Thread-safe SQLite manager for LexiQuest."""
+
+    def __init__(self, db_path: str | Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_schema()
+        self._seed_initial_data()
+
+    @contextmanager
+    def connect(self):
+        with self._lock:
+            conn = sqlite3.connect(str(self.db_path), timeout=20.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA journal_mode = WAL")
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def _init_schema(self) -> None:
+        with self.connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    avatar TEXT NOT NULL DEFAULT '🦊',
+                    accent_color TEXT NOT NULL DEFAULT '#7c5cff',
+                    daily_goal INTEGER NOT NULL DEFAULT 15,
+                    voice_accent TEXT NOT NULL DEFAULT 'en-US',
+                    speech_rate REAL NOT NULL DEFAULT 1.0,
+                    sound_enabled INTEGER NOT NULL DEFAULT 1,
+                    theme TEXT NOT NULL DEFAULT 'dark',
+                    xp INTEGER NOT NULL DEFAULT 0,
+                    sparks INTEGER NOT NULL DEFAULT 120,
+                    streak_days INTEGER NOT NULL DEFAULT 0,
+                    best_streak INTEGER NOT NULL DEFAULT 0,
+                    last_study_date TEXT,
+                    total_study_seconds INTEGER NOT NULL DEFAULT 0,
+                    settings_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS words (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    word TEXT NOT NULL,
+                    word_lower TEXT NOT NULL,
+                    translation TEXT NOT NULL,
+                    alt_translations_json TEXT NOT NULL DEFAULT '[]',
+                    phonetic TEXT NOT NULL DEFAULT '',
+                    audio_url TEXT NOT NULL DEFAULT '',
+                    part_of_speech TEXT NOT NULL DEFAULT '',
+                    cefr TEXT NOT NULL DEFAULT 'B1',
+                    category TEXT NOT NULL DEFAULT 'Мій словник',
+                    spelling_variants_json TEXT NOT NULL DEFAULT '[]',
+                    definition_en TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    is_shared INTEGER NOT NULL DEFAULT 1,
+                    owner_profile_id INTEGER NOT NULL DEFAULT 1,
+                    is_custom INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_words_lower ON words(word_lower);
+                CREATE INDEX IF NOT EXISTS idx_words_owner ON words(owner_profile_id, is_shared);
+
+                CREATE TABLE IF NOT EXISTS word_examples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    word_id INTEGER NOT NULL REFERENCES words(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    sentence_en TEXT NOT NULL,
+                    sentence_uk TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_examples_word ON word_examples(word_id, position);
+
+                CREATE TABLE IF NOT EXISTS user_word_progress (
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    word_id INTEGER NOT NULL REFERENCES words(id) ON DELETE CASCADE,
+                    mastery_level INTEGER NOT NULL DEFAULT 0,
+                    ease_factor REAL NOT NULL DEFAULT 2.5,
+                    interval_days REAL NOT NULL DEFAULT 0.0,
+                    repetitions INTEGER NOT NULL DEFAULT 0,
+                    lapses INTEGER NOT NULL DEFAULT 0,
+                    streak_correct INTEGER NOT NULL DEFAULT 0,
+                    total_correct INTEGER NOT NULL DEFAULT 0,
+                    total_wrong INTEGER NOT NULL DEFAULT 0,
+                    avg_response_ms INTEGER NOT NULL DEFAULT 0,
+                    last_example_index INTEGER NOT NULL DEFAULT -1,
+                    next_review_at TEXT,
+                    last_reviewed_at TEXT,
+                    is_favorite INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (profile_id, word_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_progress_due ON user_word_progress(profile_id, next_review_at);
+
+                CREATE TABLE IF NOT EXISTS review_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    word_id INTEGER NOT NULL REFERENCES words(id) ON DELETE CASCADE,
+                    session_id INTEGER,
+                    game_mode TEXT NOT NULL,
+                    is_correct INTEGER NOT NULL,
+                    response_ms INTEGER NOT NULL DEFAULT 0,
+                    hint_used INTEGER NOT NULL DEFAULT 0,
+                    xp_earned INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_review_logs_prof ON review_logs(profile_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS game_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    session_type TEXT NOT NULL,
+                    total_rounds INTEGER NOT NULL DEFAULT 0,
+                    correct_rounds INTEGER NOT NULL DEFAULT 0,
+                    max_combo INTEGER NOT NULL DEFAULT 0,
+                    xp_earned INTEGER NOT NULL DEFAULT 0,
+                    sparks_earned INTEGER NOT NULL DEFAULT 0,
+                    words_practiced INTEGER NOT NULL DEFAULT 0,
+                    words_leveled_up INTEGER NOT NULL DEFAULT 0,
+                    boss_cleared INTEGER NOT NULL DEFAULT 0,
+                    duration_seconds INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_sessions_prof ON game_sessions(profile_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS daily_activity (
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    study_date TEXT NOT NULL,
+                    reviews_count INTEGER NOT NULL DEFAULT 0,
+                    correct_count INTEGER NOT NULL DEFAULT 0,
+                    new_words_learned INTEGER NOT NULL DEFAULT 0,
+                    words_added INTEGER NOT NULL DEFAULT 0,
+                    xp_earned INTEGER NOT NULL DEFAULT 0,
+                    study_seconds INTEGER NOT NULL DEFAULT 0,
+                    sessions_completed INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (profile_id, study_date)
+                );
+
+                CREATE TABLE IF NOT EXISTS profile_achievements (
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    achievement_id TEXT NOT NULL,
+                    unlocked_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, achievement_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS lookup_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            self._migrate_schema_conn(conn)
+
+    def _migrate_schema_conn(self, conn: sqlite3.Connection) -> None:
+        """Non-destructive schema migration for FSRS & daily new-word preferences."""
+        def ensure_columns(table: str, cols: list[tuple[str, str]]) -> None:
+            existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            for name, ddl in cols:
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+        ensure_columns(
+            "profiles",
+            [
+                ("target_retention", "REAL NOT NULL DEFAULT 0.90"),
+                ("daily_new_limit", "INTEGER NOT NULL DEFAULT 10"),
+                ("same_day_hours", "REAL NOT NULL DEFAULT 4.0"),
+            ],
+        )
+        ensure_columns(
+            "user_word_progress",
+            [
+                ("fsrs_stability", "REAL NOT NULL DEFAULT 0.0"),
+                ("fsrs_difficulty", "REAL NOT NULL DEFAULT 5.0"),
+                ("fsrs_state", "TEXT NOT NULL DEFAULT 'new'"),
+                ("learning_step", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        )
+
+    def _seed_initial_data(self) -> None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            p_count = conn.execute("SELECT COUNT(*) FROM profiles").fetchone()[0]
+            if p_count == 0:
+                conn.execute(
+                    """
+                    INSERT INTO profiles (name, avatar, accent_color, daily_goal, theme, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    ("Гравець 1", "🦁", "#7c5cff", 15, "dark", now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO profiles (name, avatar, accent_color, daily_goal, theme, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    ("Гравець 2", "🦋", "#ec4899", 15, "dark", now),
+                )
+
+            defaults = {
+                "active_profile_id": "1",
+                "auto_update_enabled": "true",
+                "auto_install_updates": "false",
+                "update_source_type": "github",
+                "update_source_value": "",
+                "lan_access_enabled": "false",
+                "last_update_check": "",
+                "installed_packs_json": "[]",
+            }
+            for k, v in defaults.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
+                    (k, v),
+                )
+
+            w_count = conn.execute("SELECT COUNT(*) FROM words").fetchone()[0]
+            if w_count == 0:
+                for item in STARTER_WORDS:
+                    self._insert_word_conn(conn, item, owner_profile_id=1, is_shared=True, is_custom=False)
+
+    def _insert_word_conn(
+        self,
+        conn: sqlite3.Connection,
+        data: dict[str, Any],
+        owner_profile_id: int = 1,
+        is_shared: bool = True,
+        is_custom: bool = True,
+    ) -> int:
+        now = utc_now_iso()
+        word_text = data["word"].strip()
+        word_lower = word_text.lower()
+        cur = conn.execute(
+            """
+            INSERT INTO words (
+                word, word_lower, translation, alt_translations_json, phonetic, audio_url,
+                part_of_speech, cefr, category, spelling_variants_json, definition_en,
+                notes, is_shared, owner_profile_id, is_custom, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                word_text,
+                word_lower,
+                data.get("translation", "").strip(),
+                json.dumps(data.get("alt_translations", []), ensure_ascii=False),
+                data.get("phonetic", "").strip(),
+                data.get("audio_url", "").strip(),
+                data.get("part_of_speech", "").strip(),
+                data.get("cefr", "B1").strip() or "B1",
+                data.get("category", "Мій словник").strip() or "Мій словник",
+                json.dumps(data.get("spelling_variants", []), ensure_ascii=False),
+                data.get("definition_en", "").strip(),
+                data.get("notes", "").strip(),
+                1 if is_shared else 0,
+                int(owner_profile_id),
+                1 if is_custom else 0,
+                now,
+                now,
+            ),
+        )
+        word_id = int(cur.lastrowid)
+        examples = data.get("examples", [])[:3]
+        for idx, ex in enumerate(examples):
+            en = (ex.get("en") or ex.get("sentence_en") or "").strip()
+            uk = (ex.get("uk") or ex.get("sentence_uk") or "").strip()
+            if en:
+                conn.execute(
+                    "INSERT INTO word_examples (word_id, position, sentence_en, sentence_uk) VALUES (?, ?, ?, ?)",
+                    (word_id, idx, en, uk),
+                )
+        return word_id
+
+    # ---------------- App Settings ----------------
+
+    def get_app_settings(self) -> dict[str, str]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+            return {r["key"]: r["value"] for r in rows}
+
+    def set_app_setting(self, key: str, value: Any) -> None:
+        if isinstance(value, bool):
+            sval = "true" if value else "false"
+        elif isinstance(value, (dict, list)):
+            sval = json.dumps(value, ensure_ascii=False)
+        else:
+            sval = str(value)
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, sval),
+            )
+
+    # ---------------- Profiles ----------------
+
+    def _hydrate_profile(self, row: sqlite3.Row, conn: sqlite3.Connection) -> dict[str, Any]:
+        p = dict(row)
+        p["sound_enabled"] = bool(p["sound_enabled"])
+        try:
+            p["settings"] = json.loads(p.pop("settings_json", "{}") or "{}")
+        except Exception:
+            p["settings"] = {}
+        # Check if streak expired (older than yesterday)
+        today = date.today()
+        last_str = p.get("last_study_date")
+        if last_str:
+            try:
+                last_d = date.fromisoformat(last_str)
+                if (today - last_d).days > 1:
+                    p["streak_days"] = 0
+            except ValueError:
+                pass
+        p["level_info"] = calc_level_info(p["xp"])
+        today_row = conn.execute(
+            "SELECT * FROM daily_activity WHERE profile_id = ? AND study_date = ?",
+            (p["id"], local_today_str()),
+        ).fetchone()
+        p["today"] = dict(today_row) if today_row else {
+            "reviews_count": 0,
+            "correct_count": 0,
+            "new_words_learned": 0,
+            "words_added": 0,
+            "xp_earned": 0,
+            "study_seconds": 0,
+            "sessions_completed": 0,
+        }
+        return p
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM profiles ORDER BY id ASC").fetchall()
+            return [self._hydrate_profile(r, conn) for r in rows]
+
+    def get_profile(self, profile_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+            return self._hydrate_profile(row, conn) if row else None
+
+    def get_active_profile_id(self) -> int:
+        settings = self.get_app_settings()
+        try:
+            pid = int(settings.get("active_profile_id", "1"))
+        except ValueError:
+            pid = 1
+        with self.connect() as conn:
+            row = conn.execute("SELECT id FROM profiles WHERE id = ?", (pid,)).fetchone()
+            if row:
+                return int(row["id"])
+            first = conn.execute("SELECT id FROM profiles ORDER BY id ASC LIMIT 1").fetchone()
+            return int(first["id"]) if first else 1
+
+    def create_profile(self, name: str, avatar: str = "🦊", accent_color: str = "#10b981", daily_goal: int = 15) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO profiles (name, avatar, accent_color, daily_goal, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (name.strip() or "Новий гравець", avatar.strip() or "🦊", accent_color or "#10b981", max(5, int(daily_goal)), now),
+            )
+            pid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM profiles WHERE id = ?", (pid,)).fetchone()
+            return self._hydrate_profile(row, conn)
+
+    def update_profile(self, profile_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
+        allowed = {
+            "name", "avatar", "accent_color", "daily_goal", "voice_accent",
+            "speech_rate", "sound_enabled", "theme",
+            "target_retention", "daily_new_limit", "same_day_hours",
+        }
+        fields = []
+        values = []
+        for k, v in updates.items():
+            if k in allowed:
+                fields.append(f"{k} = ?")
+                if k == "sound_enabled":
+                    values.append(1 if v else 0)
+                elif k == "daily_goal":
+                    values.append(max(5, min(200, int(v))))
+                elif k == "speech_rate":
+                    values.append(max(0.5, min(1.5, float(v))))
+                elif k == "target_retention":
+                    values.append(round(max(0.80, min(0.97, float(v))), 2))
+                elif k == "daily_new_limit":
+                    values.append(max(3, min(50, int(v))))
+                elif k == "same_day_hours":
+                    values.append(round(max(1.0, min(12.0, float(v))), 1))
+                else:
+                    values.append(v)
+        if "settings" in updates and isinstance(updates["settings"], dict):
+            fields.append("settings_json = ?")
+            values.append(json.dumps(updates["settings"], ensure_ascii=False))
+        if not fields:
+            return self.get_profile(profile_id)
+        values.append(profile_id)
+        with self.connect() as conn:
+            conn.execute(f"UPDATE profiles SET {', '.join(fields)} WHERE id = ?", values)
+            row = conn.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+            return self._hydrate_profile(row, conn) if row else None
+
+    def delete_profile(self, profile_id: int) -> bool:
+        with self.connect() as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM profiles").fetchone()[0]
+            if cnt <= 1:
+                return False
+            conn.execute("DELETE FROM profiles WHERE id = ?", (profile_id,))
+            active = self.get_active_profile_id()
+            if active == profile_id:
+                first = conn.execute("SELECT id FROM profiles ORDER BY id ASC LIMIT 1").fetchone()
+                if first:
+                    conn.execute(
+                        "INSERT INTO app_settings (key, value) VALUES ('active_profile_id', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (str(first["id"]),),
+                    )
+            return True
+
+    # ---------------- Words & Examples ----------------
+
+    def _attach_examples(self, conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+        if not rows:
+            return []
+        ids = [int(r["id"]) for r in rows]
+        placeholders = ",".join("?" for _ in ids)
+        ex_rows = conn.execute(
+            f"SELECT * FROM word_examples WHERE word_id IN ({placeholders}) ORDER BY word_id, position ASC",
+            ids,
+        ).fetchall()
+        ex_map: dict[int, list[dict[str, Any]]] = {}
+        for er in ex_rows:
+            ex_map.setdefault(int(er["word_id"]), []).append(
+                {"id": er["id"], "position": er["position"], "en": er["sentence_en"], "uk": er["sentence_uk"]}
+            )
+
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["alt_translations"] = json.loads(d.pop("alt_translations_json", "[]") or "[]")
+            d["spelling_variants"] = json.loads(d.pop("spelling_variants_json", "[]") or "[]")
+            d["is_shared"] = bool(d["is_shared"])
+            d["is_custom"] = bool(d["is_custom"])
+            d["is_favorite"] = bool(d.get("is_favorite", 0))
+            d["mastery_level"] = int(d.get("mastery_level") or 0)
+            d["ease_factor"] = float(d.get("ease_factor") or 2.5)
+            d["interval_days"] = float(d.get("interval_days") or 0.0)
+            d["repetitions"] = int(d.get("repetitions") or 0)
+            d["lapses"] = int(d.get("lapses") or 0)
+            d["streak_correct"] = int(d.get("streak_correct") or 0)
+            d["total_correct"] = int(d.get("total_correct") or 0)
+            d["total_wrong"] = int(d.get("total_wrong") or 0)
+            d["avg_response_ms"] = int(d.get("avg_response_ms") or 0)
+            d["last_example_index"] = int(d["last_example_index"]) if d.get("last_example_index") is not None else -1
+            d["fsrs_stability"] = float(d.get("fsrs_stability") or 0.0)
+            d["fsrs_difficulty"] = float(d.get("fsrs_difficulty") or 5.0)
+            d["fsrs_state"] = str(d.get("fsrs_state") or ("new" if d["mastery_level"] == 0 else "review"))
+            d["learning_step"] = int(d.get("learning_step") or 0)
+
+            # Live FSRS Retrievability (0..100%) using power-law forgetting curve: R(t,S) = (1 + (19/81)*t/S)^(-0.5)
+            retr_pct = None
+            last_rev = d.get("last_reviewed_at")
+            if last_rev and d["mastery_level"] > 0:
+                try:
+                    last_dt = datetime.strptime(last_rev, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                    elapsed_days = max(0.0, (now_dt - last_dt).total_seconds() / 86400.0)
+                    stab = d["fsrs_stability"] if d["fsrs_stability"] > 0.05 else max(0.25, d["interval_days"] or 0.35)
+                    r_val = (1.0 + (19.0 / 81.0) * (elapsed_days / stab)) ** (-0.5)
+                    retr_pct = int(round(max(0.0, min(1.0, r_val)) * 100))
+                except ValueError:
+                    retr_pct = None
+            d["retrievability"] = retr_pct
+
+            nrev = d.get("next_review_at")
+            d["is_due"] = bool(nrev and nrev <= now_iso and d["mastery_level"] > 0)
+            d["examples"] = ex_map.get(int(d["id"]), [])
+            out.append(d)
+        return out
+
+    def list_words(
+        self,
+        profile_id: int,
+        search: str = "",
+        stage: str = "all",
+        category: str = "",
+        cefr: str = "",
+        scope: str = "all",
+        sort: str = "recent",
+    ) -> list[dict[str, Any]]:
+        now_iso = utc_now_iso()
+        where = ["(w.is_shared = 1 OR w.owner_profile_id = ?)"]
+        params: list[Any] = [profile_id]
+
+        if search.strip():
+            q = f"%{search.strip().lower()}%"
+            where.append("(w.word_lower LIKE ? OR LOWER(w.translation) LIKE ? OR LOWER(w.category) LIKE ?)")
+            params.extend([q, q, q])
+        if category.strip():
+            where.append("w.category = ?")
+            params.append(category.strip())
+        if cefr.strip():
+            where.append("w.cefr = ?")
+            params.append(cefr.strip())
+        if scope == "shared":
+            where.append("w.is_shared = 1")
+        elif scope == "personal":
+            where.append("w.is_shared = 0 AND w.owner_profile_id = ?")
+            params.append(profile_id)
+        elif scope == "favorites":
+            where.append("COALESCE(p.is_favorite, 0) = 1")
+
+        if stage == "new":
+            where.append("COALESCE(p.mastery_level, 0) = 0")
+        elif stage == "learning":
+            where.append("COALESCE(p.mastery_level, 0) BETWEEN 1 AND 2")
+        elif stage == "practiced":
+            where.append("COALESCE(p.mastery_level, 0) BETWEEN 3 AND 4")
+        elif stage == "mastered":
+            where.append("COALESCE(p.mastery_level, 0) >= 5")
+        elif stage == "due":
+            where.append("COALESCE(p.mastery_level, 0) > 0 AND p.next_review_at IS NOT NULL AND p.next_review_at <= ?")
+            params.append(now_iso)
+        elif stage == "weak":
+            where.append("(COALESCE(p.lapses, 0) > 0 OR COALESCE(p.total_wrong, 0) > COALESCE(p.total_correct, 0))")
+
+        order_map = {
+            "recent": "w.id DESC",
+            "alpha": "w.word_lower ASC",
+            "mastery_desc": "COALESCE(p.mastery_level, 0) DESC, w.word_lower ASC",
+            "mastery_asc": "COALESCE(p.mastery_level, 0) ASC, w.id DESC",
+            "due": "CASE WHEN p.next_review_at IS NULL THEN 1 ELSE 0 END, p.next_review_at ASC",
+            "weak": "COALESCE(p.lapses, 0) DESC, COALESCE(p.total_wrong, 0) DESC",
+        }
+        order_sql = order_map.get(sort, "w.id DESC")
+
+        sql = f"""
+            SELECT w.*,
+                   COALESCE(p.mastery_level, 0) AS mastery_level,
+                   COALESCE(p.ease_factor, 2.5) AS ease_factor,
+                   COALESCE(p.interval_days, 0.0) AS interval_days,
+                   COALESCE(p.repetitions, 0) AS repetitions,
+                   COALESCE(p.lapses, 0) AS lapses,
+                   COALESCE(p.streak_correct, 0) AS streak_correct,
+                   COALESCE(p.total_correct, 0) AS total_correct,
+                   COALESCE(p.total_wrong, 0) AS total_wrong,
+                   COALESCE(p.avg_response_ms, 0) AS avg_response_ms,
+                   COALESCE(p.last_example_index, -1) AS last_example_index,
+                   COALESCE(p.fsrs_stability, 0.0) AS fsrs_stability,
+                   COALESCE(p.fsrs_difficulty, 5.0) AS fsrs_difficulty,
+                   COALESCE(p.fsrs_state, 'new') AS fsrs_state,
+                   COALESCE(p.learning_step, 0) AS learning_step,
+                   p.next_review_at,
+                   p.last_reviewed_at,
+                   COALESCE(p.is_favorite, 0) AS is_favorite,
+                   owner.name AS owner_name,
+                   owner.avatar AS owner_avatar
+            FROM words w
+            LEFT JOIN user_word_progress p ON p.word_id = w.id AND p.profile_id = ?
+            LEFT JOIN profiles owner ON owner.id = w.owner_profile_id
+            WHERE {' AND '.join(where)}
+            ORDER BY {order_sql}
+        """
+        with self.connect() as conn:
+            rows = conn.execute(sql, [profile_id] + params).fetchall()
+            return self._attach_examples(conn, rows)
+
+    def get_word(self, word_id: int, profile_id: int) -> dict[str, Any] | None:
+        sql = """
+            SELECT w.*,
+                   COALESCE(p.mastery_level, 0) AS mastery_level,
+                   COALESCE(p.ease_factor, 2.5) AS ease_factor,
+                   COALESCE(p.interval_days, 0.0) AS interval_days,
+                   COALESCE(p.repetitions, 0) AS repetitions,
+                   COALESCE(p.lapses, 0) AS lapses,
+                   COALESCE(p.streak_correct, 0) AS streak_correct,
+                   COALESCE(p.total_correct, 0) AS total_correct,
+                   COALESCE(p.total_wrong, 0) AS total_wrong,
+                   COALESCE(p.avg_response_ms, 0) AS avg_response_ms,
+                   COALESCE(p.last_example_index, -1) AS last_example_index,
+                   COALESCE(p.fsrs_stability, 0.0) AS fsrs_stability,
+                   COALESCE(p.fsrs_difficulty, 5.0) AS fsrs_difficulty,
+                   COALESCE(p.fsrs_state, 'new') AS fsrs_state,
+                   COALESCE(p.learning_step, 0) AS learning_step,
+                   p.next_review_at,
+                   p.last_reviewed_at,
+                   COALESCE(p.is_favorite, 0) AS is_favorite,
+                   owner.name AS owner_name,
+                   owner.avatar AS owner_avatar
+            FROM words w
+            LEFT JOIN user_word_progress p ON p.word_id = w.id AND p.profile_id = ?
+            LEFT JOIN profiles owner ON owner.id = w.owner_profile_id
+            WHERE w.id = ?
+        """
+        with self.connect() as conn:
+            row = conn.execute(sql, (profile_id, word_id)).fetchone()
+            if not row:
+                return None
+            return self._attach_examples(conn, [row])[0]
+
+    def find_word_by_text(self, word: str, profile_id: int) -> dict[str, Any] | None:
+        w = word.strip().lower()
+        if not w:
+            return None
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM words WHERE word_lower = ? AND (is_shared = 1 OR owner_profile_id = ?) LIMIT 1",
+                (w, profile_id),
+            ).fetchone()
+            if not row:
+                return None
+        return self.get_word(int(row["id"]), profile_id)
+
+    def add_word(self, profile_id: int, data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Add a word. Returns (word_dict, created_new). Avoids duplicates for same profile."""
+        existing = self.find_word_by_text(data.get("word", ""), profile_id)
+        if existing:
+            return existing, False
+        is_shared = bool(data.get("is_shared", True))
+        with self.connect() as conn:
+            wid = self._insert_word_conn(conn, data, owner_profile_id=profile_id, is_shared=is_shared, is_custom=True)
+            # Track daily words_added & award small XP
+            today = local_today_str()
+            conn.execute(
+                """
+                INSERT INTO daily_activity (profile_id, study_date, words_added, xp_earned)
+                VALUES (?, ?, 1, 10)
+                ON CONFLICT(profile_id, study_date) DO UPDATE SET
+                    words_added = words_added + 1,
+                    xp_earned = xp_earned + 10
+                """,
+                (profile_id, today),
+            )
+            conn.execute("UPDATE profiles SET xp = xp + 10, sparks = sparks + 5 WHERE id = ?", (profile_id,))
+        self.evaluate_achievements(profile_id)
+        word_obj = self.get_word(wid, profile_id)
+        return word_obj, True  # type: ignore[return-value]
+
+    def update_word(self, word_id: int, profile_id: int, data: dict[str, Any]) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            row = conn.execute("SELECT id FROM words WHERE id = ?", (word_id,)).fetchone()
+            if not row:
+                return None
+            fields = ["updated_at = ?"]
+            vals: list[Any] = [now]
+            str_map = ["word", "translation", "phonetic", "audio_url", "part_of_speech", "cefr", "category", "definition_en", "notes"]
+            for f in str_map:
+                if f in data:
+                    val = str(data[f]).strip()
+                    fields.append(f"{f} = ?")
+                    vals.append(val)
+                    if f == "word":
+                        fields.append("word_lower = ?")
+                        vals.append(val.lower())
+            if "alt_translations" in data:
+                fields.append("alt_translations_json = ?")
+                vals.append(json.dumps(data["alt_translations"], ensure_ascii=False))
+            if "spelling_variants" in data:
+                fields.append("spelling_variants_json = ?")
+                vals.append(json.dumps(data["spelling_variants"], ensure_ascii=False))
+            if "is_shared" in data:
+                fields.append("is_shared = ?")
+                vals.append(1 if data["is_shared"] else 0)
+            vals.append(word_id)
+            conn.execute(f"UPDATE words SET {', '.join(fields)} WHERE id = ?", vals)
+
+            if "examples" in data and isinstance(data["examples"], list):
+                conn.execute("DELETE FROM word_examples WHERE word_id = ?", (word_id,))
+                for idx, ex in enumerate(data["examples"][:3]):
+                    en = (ex.get("en") or ex.get("sentence_en") or "").strip()
+                    uk = (ex.get("uk") or ex.get("sentence_uk") or "").strip()
+                    if en:
+                        conn.execute(
+                            "INSERT INTO word_examples (word_id, position, sentence_en, sentence_uk) VALUES (?, ?, ?, ?)",
+                            (word_id, idx, en, uk),
+                        )
+
+            if "is_favorite" in data:
+                fav = 1 if data["is_favorite"] else 0
+                conn.execute(
+                    """
+                    INSERT INTO user_word_progress (profile_id, word_id, is_favorite)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(profile_id, word_id) DO UPDATE SET is_favorite = excluded.is_favorite
+                    """,
+                    (profile_id, word_id, fav),
+                )
+        return self.get_word(word_id, profile_id)
+
+    def delete_word(self, word_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM words WHERE id = ?", (word_id,))
+            return cur.rowcount > 0
+
+    def get_categories(self, profile_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT w.category,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN COALESCE(p.mastery_level, 0) >= 5 THEN 1 ELSE 0 END) AS mastered
+                FROM words w
+                LEFT JOIN user_word_progress p ON p.word_id = w.id AND p.profile_id = ?
+                WHERE w.is_shared = 1 OR w.owner_profile_id = ?
+                GROUP BY w.category
+                ORDER BY total DESC, w.category ASC
+                """,
+                (profile_id, profile_id),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---------------- Themed Packs ----------------
+
+    def list_packs(self, profile_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            existing = {
+                r["word_lower"]
+                for r in conn.execute(
+                    "SELECT word_lower FROM words WHERE is_shared = 1 OR owner_profile_id = ?",
+                    (profile_id,),
+                ).fetchall()
+            }
+        packs = []
+        for pid, pack in THEMED_PACKS.items():
+            total = len(pack["words"])
+            already = sum(1 for w in pack["words"] if w["word"].lower() in existing)
+            packs.append(
+                {
+                    "id": pid,
+                    "title": pack["title"],
+                    "description": pack["description"],
+                    "cefr": pack["cefr"],
+                    "icon": pack["icon"],
+                    "word_count": total,
+                    "installed_count": already,
+                    "is_installed": already >= total,
+                    "preview_words": [w["word"] for w in pack["words"][:5]],
+                }
+            )
+        return packs
+
+    def install_pack(self, pack_id: str, profile_id: int, is_shared: bool = True) -> dict[str, Any]:
+        pack = THEMED_PACKS.get(pack_id)
+        if not pack:
+            return {"error": "Pack not found", "added": 0}
+        added = 0
+        skipped = 0
+        with self.connect() as conn:
+            existing = {
+                r["word_lower"]
+                for r in conn.execute(
+                    "SELECT word_lower FROM words WHERE is_shared = 1 OR owner_profile_id = ?",
+                    (profile_id,),
+                ).fetchall()
+            }
+            for item in pack["words"]:
+                if item["word"].lower() in existing:
+                    skipped += 1
+                    continue
+                self._insert_word_conn(conn, item, owner_profile_id=profile_id, is_shared=is_shared, is_custom=False)
+                existing.add(item["word"].lower())
+                added += 1
+        return {"pack_id": pack_id, "title": pack["title"], "added": added, "skipped": skipped}
+
+    # ---------------- Progress, Reviews, Sessions & Streaks ----------------
+
+    def record_review_and_update_progress(
+        self,
+        profile_id: int,
+        word_id: int,
+        game_mode: str,
+        is_correct: bool,
+        response_ms: int,
+        hint_used: bool,
+        xp_earned: int,
+        new_srs: dict[str, Any],
+        example_index: int | None = None,
+        session_id: int | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        today = local_today_str()
+        with self.connect() as conn:
+            prev = conn.execute(
+                "SELECT * FROM user_word_progress WHERE profile_id = ? AND word_id = ?",
+                (profile_id, word_id),
+            ).fetchone()
+            prev_mastery = int(prev["mastery_level"]) if prev else 0
+            was_new = prev_mastery == 0 and new_srs["mastery_level"] > 0
+
+            last_ex = example_index if example_index is not None else (int(prev["last_example_index"]) if prev else -1)
+
+            conn.execute(
+                """
+                INSERT INTO user_word_progress (
+                    profile_id, word_id, mastery_level, ease_factor, interval_days,
+                    repetitions, lapses, streak_correct, total_correct, total_wrong,
+                    avg_response_ms, last_example_index,
+                    fsrs_stability, fsrs_difficulty, fsrs_state, learning_step,
+                    next_review_at, last_reviewed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id, word_id) DO UPDATE SET
+                    mastery_level = excluded.mastery_level,
+                    ease_factor = excluded.ease_factor,
+                    interval_days = excluded.interval_days,
+                    repetitions = excluded.repetitions,
+                    lapses = excluded.lapses,
+                    streak_correct = excluded.streak_correct,
+                    total_correct = excluded.total_correct,
+                    total_wrong = excluded.total_wrong,
+                    avg_response_ms = excluded.avg_response_ms,
+                    last_example_index = excluded.last_example_index,
+                    fsrs_stability = excluded.fsrs_stability,
+                    fsrs_difficulty = excluded.fsrs_difficulty,
+                    fsrs_state = excluded.fsrs_state,
+                    learning_step = excluded.learning_step,
+                    next_review_at = excluded.next_review_at,
+                    last_reviewed_at = excluded.last_reviewed_at
+                """,
+                (
+                    profile_id,
+                    word_id,
+                    new_srs["mastery_level"],
+                    new_srs["ease_factor"],
+                    new_srs["interval_days"],
+                    new_srs["repetitions"],
+                    new_srs["lapses"],
+                    new_srs["streak_correct"],
+                    new_srs["total_correct"],
+                    new_srs["total_wrong"],
+                    new_srs["avg_response_ms"],
+                    last_ex,
+                    float(new_srs.get("fsrs_stability", 0.0)),
+                    float(new_srs.get("fsrs_difficulty", 5.0)),
+                    str(new_srs.get("fsrs_state", "learning")),
+                    int(new_srs.get("learning_step", 0)),
+                    new_srs["next_review_at"],
+                    now,
+                ),
+            )
+
+            conn.execute(
+                """
+                INSERT INTO review_logs (
+                    profile_id, word_id, session_id, game_mode, is_correct, response_ms, hint_used, xp_earned, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (profile_id, word_id, session_id, game_mode, 1 if is_correct else 0, int(response_ms), 1 if hint_used else 0, int(xp_earned), now),
+            )
+
+            conn.execute(
+                """
+                INSERT INTO daily_activity (profile_id, study_date, reviews_count, correct_count, new_words_learned, xp_earned)
+                VALUES (?, ?, 1, ?, ?, ?)
+                ON CONFLICT(profile_id, study_date) DO UPDATE SET
+                    reviews_count = reviews_count + 1,
+                    correct_count = correct_count + excluded.correct_count,
+                    new_words_learned = new_words_learned + excluded.new_words_learned,
+                    xp_earned = xp_earned + excluded.xp_earned
+                """,
+                (profile_id, today, 1 if is_correct else 0, 1 if was_new else 0, int(xp_earned)),
+            )
+
+            self._touch_streak_conn(conn, profile_id, today, xp_delta=int(xp_earned), sparks_delta=(3 if is_correct else 0))
+
+        return {
+            "leveled_up_word": new_srs["mastery_level"] > prev_mastery,
+            "prev_mastery": prev_mastery,
+            "new_mastery": new_srs["mastery_level"],
+        }
+
+    def _touch_streak_conn(
+        self,
+        conn: sqlite3.Connection,
+        profile_id: int,
+        today_str: str,
+        xp_delta: int = 0,
+        sparks_delta: int = 0,
+        seconds_delta: int = 0,
+    ) -> None:
+        row = conn.execute(
+            "SELECT streak_days, best_streak, last_study_date FROM profiles WHERE id = ?",
+            (profile_id,),
+        ).fetchone()
+        if not row:
+            return
+        streak = int(row["streak_days"] or 0)
+        best = int(row["best_streak"] or 0)
+        last_str = row["last_study_date"]
+        today_d = date.fromisoformat(today_str)
+
+        if last_str != today_str:
+            if last_str:
+                try:
+                    diff = (today_d - date.fromisoformat(last_str)).days
+                    streak = streak + 1 if diff == 1 else 1
+                except ValueError:
+                    streak = 1
+            else:
+                streak = 1
+            best = max(best, streak)
+
+        conn.execute(
+            """
+            UPDATE profiles SET
+                streak_days = ?,
+                best_streak = ?,
+                last_study_date = ?,
+                xp = xp + ?,
+                sparks = MAX(0, sparks + ?),
+                total_study_seconds = total_study_seconds + ?
+            WHERE id = ?
+            """,
+            (streak, best, today_str, xp_delta, sparks_delta, seconds_delta, profile_id),
+        )
+
+    def spend_sparks(self, profile_id: int, amount: int) -> tuple[bool, int]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT sparks FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+            if not row or int(row["sparks"]) < amount:
+                return False, int(row["sparks"]) if row else 0
+            new_bal = int(row["sparks"]) - amount
+            conn.execute("UPDATE profiles SET sparks = ? WHERE id = ?", (new_bal, profile_id))
+            return True, new_bal
+
+    def finish_game_session(self, profile_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now_iso()
+        today = local_today_str()
+        total_rounds = int(payload.get("total_rounds", 0))
+        correct_rounds = int(payload.get("correct_rounds", 0))
+        max_combo = int(payload.get("max_combo", 0))
+        bonus_xp = int(payload.get("bonus_xp", 0))
+        sparks_earned = int(payload.get("sparks_earned", 15))
+        duration = max(1, int(payload.get("duration_seconds", 0)))
+        boss_cleared = 1 if payload.get("boss_cleared") else 0
+        words_practiced = int(payload.get("words_practiced", 0))
+        words_leveled_up = int(payload.get("words_leveled_up", 0))
+        session_xp = int(payload.get("total_xp", bonus_xp))
+
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO game_sessions (
+                    profile_id, session_type, total_rounds, correct_rounds, max_combo,
+                    xp_earned, sparks_earned, words_practiced, words_leveled_up,
+                    boss_cleared, duration_seconds, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    profile_id,
+                    str(payload.get("session_type", "smart_mix")),
+                    total_rounds,
+                    correct_rounds,
+                    max_combo,
+                    session_xp,
+                    sparks_earned,
+                    words_practiced,
+                    words_leveled_up,
+                    boss_cleared,
+                    duration,
+                    now,
+                ),
+            )
+            sid = int(cur.lastrowid)
+            conn.execute(
+                """
+                INSERT INTO daily_activity (profile_id, study_date, xp_earned, study_seconds, sessions_completed)
+                VALUES (?, ?, ?, ?, 1)
+                ON CONFLICT(profile_id, study_date) DO UPDATE SET
+                    xp_earned = xp_earned + excluded.xp_earned,
+                    study_seconds = study_seconds + excluded.study_seconds,
+                    sessions_completed = sessions_completed + 1
+                """,
+                (profile_id, today, bonus_xp, duration),
+            )
+            self._touch_streak_conn(conn, profile_id, today, xp_delta=bonus_xp, sparks_delta=sparks_earned, seconds_delta=duration)
+
+        newly_unlocked = self.evaluate_achievements(profile_id)
+        profile = self.get_profile(profile_id)
+        return {
+            "session_id": sid,
+            "newly_unlocked": newly_unlocked,
+            "profile": profile,
+        }
+
+    # ---------------- Achievements ----------------
+
+    def evaluate_achievements(self, profile_id: int) -> list[dict[str, Any]]:
+        now = utc_now_iso()
+        today = local_today_str()
+        unlocked_now: list[dict[str, Any]] = []
+
+        with self.connect() as conn:
+            already = {
+                r["achievement_id"]
+                for r in conn.execute(
+                    "SELECT achievement_id FROM profile_achievements WHERE profile_id = ?",
+                    (profile_id,),
+                ).fetchall()
+            }
+            prof = conn.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+            if not prof:
+                return []
+
+            sessions_cnt = conn.execute("SELECT COUNT(*) FROM game_sessions WHERE profile_id = ?", (profile_id,)).fetchone()[0]
+            custom_words = conn.execute("SELECT COUNT(*) FROM words WHERE owner_profile_id = ? AND is_custom = 1", (profile_id,)).fetchone()[0]
+            mastered_cnt = conn.execute(
+                "SELECT COUNT(*) FROM user_word_progress WHERE profile_id = ? AND mastery_level >= 5",
+                (profile_id,),
+            ).fetchone()[0]
+            perfect_sess = conn.execute(
+                "SELECT COUNT(*) FROM game_sessions WHERE profile_id = ? AND total_rounds >= 6 AND correct_rounds = total_rounds",
+                (profile_id,),
+            ).fetchone()[0]
+            max_combo = conn.execute(
+                "SELECT COALESCE(MAX(max_combo), 0) FROM game_sessions WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchone()[0]
+            boss_cnt = conn.execute(
+                "SELECT COUNT(*) FROM game_sessions WHERE profile_id = ? AND boss_cleared = 1",
+                (profile_id,),
+            ).fetchone()[0]
+            context_ok = conn.execute(
+                "SELECT COUNT(*) FROM review_logs WHERE profile_id = ? AND is_correct = 1 AND game_mode IN ('cloze', 'sentence_architect')",
+                (profile_id,),
+            ).fetchone()[0]
+            audio_ok = conn.execute(
+                "SELECT COUNT(*) FROM review_logs WHERE profile_id = ? AND is_correct = 1 AND game_mode = 'audio_radar'",
+                (profile_id,),
+            ).fetchone()[0]
+            duo_today = conn.execute(
+                "SELECT COUNT(DISTINCT profile_id) FROM daily_activity WHERE study_date = ? AND reviews_count > 0",
+                (today,),
+            ).fetchone()[0]
+
+            checks = {
+                "first_step": sessions_cnt >= 1,
+                "word_collector_5": custom_words >= 5,
+                "word_collector_25": custom_words >= 25,
+                "master_5": mastered_cnt >= 5,
+                "master_20": mastered_cnt >= 20,
+                "master_50": mastered_cnt >= 50,
+                "streak_3": int(prof["best_streak"] or 0) >= 3,
+                "streak_7": int(prof["best_streak"] or 0) >= 7,
+                "streak_30": int(prof["best_streak"] or 0) >= 30,
+                "perfect_session": perfect_sess >= 1,
+                "combo_10": int(max_combo or 0) >= 10,
+                "boss_slayer": boss_cnt >= 1,
+                "context_pro": context_ok >= 25,
+                "sonic_ear": audio_ok >= 15,
+                "xp_1000": int(prof["xp"] or 0) >= 1000,
+                "duo_sync": duo_today >= 2,
+            }
+
+            for adef in ACHIEVEMENT_DEFS:
+                aid = adef["id"]
+                if aid not in already and checks.get(aid, False):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO profile_achievements (profile_id, achievement_id, unlocked_at) VALUES (?, ?, ?)",
+                        (profile_id, aid, now),
+                    )
+                    conn.execute(
+                        "UPDATE profiles SET xp = xp + ?, sparks = sparks + 25 WHERE id = ?",
+                        (adef["xp"], profile_id),
+                    )
+                    unlocked_now.append(adef)
+        return unlocked_now
+
+    def list_achievements(self, profile_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT achievement_id, unlocked_at FROM profile_achievements WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchall()
+            unlocked = {r["achievement_id"]: r["unlocked_at"] for r in rows}
+        return [
+            {
+                **adef,
+                "unlocked": adef["id"] in unlocked,
+                "unlocked_at": unlocked.get(adef["id"]),
+            }
+            for adef in ACHIEVEMENT_DEFS
+        ]
+
+    # ---------------- Rich Statistics & Duo Analytics ----------------
+
+    def get_statistics(self, profile_id: int) -> dict[str, Any]:
+        now_iso = utc_now_iso()
+        today = date.today()
+        today_str = today.isoformat()
+        profile = self.get_profile(profile_id)
+        if not profile:
+            return {}
+
+        with self.connect() as conn:
+            # Mastery counts
+            word_rows = conn.execute(
+                """
+                SELECT w.id, w.word, w.translation, w.cefr, w.category, w.phonetic,
+                       COALESCE(p.mastery_level, 0) AS mastery_level,
+                       COALESCE(p.total_correct, 0) AS total_correct,
+                       COALESCE(p.total_wrong, 0) AS total_wrong,
+                       COALESCE(p.lapses, 0) AS lapses,
+                       p.next_review_at,
+                       p.last_reviewed_at
+                FROM words w
+                LEFT JOIN user_word_progress p ON p.word_id = w.id AND p.profile_id = ?
+                WHERE w.is_shared = 1 OR w.owner_profile_id = ?
+                """,
+                (profile_id, profile_id),
+            ).fetchall()
+
+            total_words = len(word_rows)
+            mastery_dist = {0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
+            cefr_dist: dict[str, dict[str, int]] = {}
+            due_count = 0
+            weak_words = []
+            mastered_recent = []
+
+            for r in word_rows:
+                ml = min(5, max(0, int(r["mastery_level"])))
+                mastery_dist[ml] += 1
+                lvl = (r["cefr"] or "B1").upper()
+                cefr_entry = cefr_dist.setdefault(lvl, {"total": 0, "mastered": 0})
+                cefr_entry["total"] += 1
+                if ml >= 5:
+                    cefr_entry["mastered"] += 1
+                    mastered_recent.append(dict(r))
+                if ml > 0 and r["next_review_at"] and r["next_review_at"] <= now_iso:
+                    due_count += 1
+                tc = int(r["total_correct"])
+                tw = int(r["total_wrong"])
+                if tw > 0 and (int(r["lapses"]) > 0 or tw / max(1, tc + tw) >= 0.3):
+                    acc = round((tc / max(1, tc + tw)) * 100)
+                    weak_words.append(
+                        {
+                            "id": r["id"],
+                            "word": r["word"],
+                            "translation": r["translation"],
+                            "phonetic": r["phonetic"],
+                            "lapses": int(r["lapses"]),
+                            "total_wrong": tw,
+                            "total_correct": tc,
+                            "accuracy": acc,
+                            "mastery_level": ml,
+                        }
+                    )
+
+            weak_words.sort(key=lambda x: (-x["lapses"], x["accuracy"], -x["total_wrong"]))
+            mastered_recent.sort(key=lambda x: x.get("last_reviewed_at") or "", reverse=True)
+
+            # Overall accuracy
+            rev_tot = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(SUM(is_correct), 0) AS ok, COALESCE(AVG(response_ms), 0) AS avg_ms FROM review_logs WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchone()
+            total_reviews = int(rev_tot["cnt"] or 0)
+            total_ok = int(rev_tot["ok"] or 0)
+            accuracy_pct = round((total_ok / total_reviews) * 100, 1) if total_reviews else 0.0
+            avg_response_ms = int(rev_tot["avg_ms"] or 0)
+
+            # 84-day activity heatmap (12 weeks)
+            start_84 = (today - timedelta(days=83)).isoformat()
+            act_rows = conn.execute(
+                "SELECT * FROM daily_activity WHERE profile_id = ? AND study_date >= ? ORDER BY study_date ASC",
+                (profile_id, start_84),
+            ).fetchall()
+            act_map = {r["study_date"]: dict(r) for r in act_rows}
+            heatmap = []
+            for offset in range(83, -1, -1):
+                d_str = (today - timedelta(days=offset)).isoformat()
+                row = act_map.get(d_str)
+                revs = int(row["reviews_count"]) if row else 0
+                xp = int(row["xp_earned"]) if row else 0
+                level = 0
+                if revs >= 30:
+                    level = 4
+                elif revs >= 18:
+                    level = 3
+                elif revs >= 8:
+                    level = 2
+                elif revs >= 1:
+                    level = 1
+                heatmap.append({"date": d_str, "reviews": revs, "xp": xp, "level": level})
+
+            # Last 14 days detailed chart
+            daily_14 = []
+            for offset in range(13, -1, -1):
+                d_obj = today - timedelta(days=offset)
+                d_str = d_obj.isoformat()
+                row = act_map.get(d_str)
+                revs = int(row["reviews_count"]) if row else 0
+                corr = int(row["correct_count"]) if row else 0
+                daily_14.append(
+                    {
+                        "date": d_str,
+                        "label": d_obj.strftime("%d.%m"),
+                        "reviews": revs,
+                        "correct": corr,
+                        "accuracy": round((corr / revs) * 100) if revs else 0,
+                        "xp": int(row["xp_earned"]) if row else 0,
+                        "new_words": int(row["new_words_learned"]) if row else 0,
+                    }
+                )
+
+            # Performance by unified game mode
+            mode_rows = conn.execute(
+                """
+                SELECT game_mode,
+                       COUNT(*) AS total,
+                       SUM(is_correct) AS correct,
+                       AVG(response_ms) AS avg_ms
+                FROM review_logs
+                WHERE profile_id = ?
+                GROUP BY game_mode
+                ORDER BY total DESC
+                """,
+                (profile_id,),
+            ).fetchall()
+            game_modes = [
+                {
+                    "mode": r["game_mode"],
+                    "total": int(r["total"]),
+                    "correct": int(r["correct"] or 0),
+                    "accuracy": round((int(r["correct"] or 0) / max(1, int(r["total"]))) * 100, 1),
+                    "avg_ms": int(r["avg_ms"] or 0),
+                }
+                for r in mode_rows
+            ]
+
+            # Recent sessions
+            sess_rows = conn.execute(
+                "SELECT * FROM game_sessions WHERE profile_id = ? ORDER BY id DESC LIMIT 12",
+                (profile_id,),
+            ).fetchall()
+            recent_sessions = [dict(r) for r in sess_rows]
+
+            # Duo / All-profiles friendly leaderboard!
+            all_profiles = conn.execute("SELECT * FROM profiles ORDER BY xp DESC, id ASC").fetchall()
+            week_start = (today - timedelta(days=6)).isoformat()
+            duo_board = []
+            for pr in all_profiles:
+                pid = int(pr["id"])
+                wk = conn.execute(
+                    "SELECT COALESCE(SUM(xp_earned), 0) AS wk_xp, COALESCE(SUM(reviews_count), 0) AS wk_rev FROM daily_activity WHERE profile_id = ? AND study_date >= ?",
+                    (pid, week_start),
+                ).fetchone()
+                td = conn.execute(
+                    "SELECT COALESCE(reviews_count, 0) AS rev, COALESCE(xp_earned, 0) AS xp FROM daily_activity WHERE profile_id = ? AND study_date = ?",
+                    (pid, today_str),
+                ).fetchone()
+                mast = conn.execute(
+                    "SELECT COUNT(*) FROM user_word_progress WHERE profile_id = ? AND mastery_level >= 5",
+                    (pid,),
+                ).fetchone()[0]
+                pr_streak = int(pr["streak_days"] or 0)
+                if pr["last_study_date"]:
+                    try:
+                        if (today - date.fromisoformat(pr["last_study_date"])).days > 1:
+                            pr_streak = 0
+                    except ValueError:
+                        pass
+                duo_board.append(
+                    {
+                        "id": pid,
+                        "name": pr["name"],
+                        "avatar": pr["avatar"],
+                        "accent_color": pr["accent_color"],
+                        "xp": int(pr["xp"] or 0),
+                        "level": calc_level_info(int(pr["xp"] or 0))["level"],
+                        "streak_days": pr_streak,
+                        "mastered": int(mast),
+                        "weekly_xp": int(wk["wk_xp"] or 0),
+                        "weekly_reviews": int(wk["wk_rev"] or 0),
+                        "today_reviews": int(td["rev"]) if td else 0,
+                        "daily_goal": int(pr["daily_goal"] or 15),
+                        "is_current": pid == profile_id,
+                    }
+                )
+
+            # Word of the Day (deterministic per day)
+            wotd = None
+            if word_rows:
+                idx = int(today.strftime("%Y%m%d")) % len(word_rows)
+                wotd_id = int(word_rows[idx]["id"])
+                wotd_row = conn.execute(
+                    """
+                    SELECT w.*, COALESCE(p.mastery_level, 0) AS mastery_level,
+                           COALESCE(p.ease_factor, 2.5) AS ease_factor,
+                           COALESCE(p.interval_days, 0.0) AS interval_days,
+                           COALESCE(p.repetitions, 0) AS repetitions,
+                           COALESCE(p.lapses, 0) AS lapses,
+                           COALESCE(p.streak_correct, 0) AS streak_correct,
+                           COALESCE(p.total_correct, 0) AS total_correct,
+                           COALESCE(p.total_wrong, 0) AS total_wrong,
+                           COALESCE(p.avg_response_ms, 0) AS avg_response_ms,
+                           COALESCE(p.last_example_index, -1) AS last_example_index,
+                           p.next_review_at, p.last_reviewed_at,
+                           COALESCE(p.is_favorite, 0) AS is_favorite
+                    FROM words w
+                    LEFT JOIN user_word_progress p ON p.word_id = w.id AND p.profile_id = ?
+                    WHERE w.id = ?
+                    """,
+                    (profile_id, wotd_id),
+                ).fetchone()
+                if wotd_row:
+                    wotd = self._attach_examples(conn, [wotd_row])[0]
+
+        learned_words = total_words - mastery_dist[0]
+        mastered_words = mastery_dist[5]
+
+        return {
+            "profile": profile,
+            "summary": {
+                "total_words": total_words,
+                "new_words": mastery_dist[0],
+                "learning_words": mastery_dist[1] + mastery_dist[2],
+                "practiced_words": mastery_dist[3] + mastery_dist[4],
+                "mastered_words": mastered_words,
+                "learned_words": learned_words,
+                "due_count": due_count,
+                "total_reviews": total_reviews,
+                "accuracy_pct": accuracy_pct,
+                "avg_response_ms": avg_response_ms,
+                "total_study_minutes": round(int(profile["total_study_seconds"] or 0) / 60, 1),
+            },
+            "mastery_distribution": [
+                {"level": 0, "label": "Нові", "count": mastery_dist[0], "color": "#64748b"},
+                {"level": 1, "label": "Початок", "count": mastery_dist[1], "color": "#f59e0b"},
+                {"level": 2, "label": "Знайомі", "count": mastery_dist[2], "color": "#38bdf8"},
+                {"level": 3, "label": "Закріплення", "count": mastery_dist[3], "color": "#818cf8"},
+                {"level": 4, "label": "Впевнені", "count": mastery_dist[4], "color": "#a855f7"},
+                {"level": 5, "label": "Засвоєні", "count": mastery_dist[5], "color": "#10b981"},
+            ],
+            "cefr_distribution": [
+                {"cefr": lvl, **cefr_dist.get(lvl, {"total": 0, "mastered": 0})}
+                for lvl in ["A1", "A2", "B1", "B2", "C1", "C2"]
+                if cefr_dist.get(lvl, {}).get("total", 0) > 0
+            ],
+            "heatmap": heatmap,
+            "daily_14": daily_14,
+            "game_modes": game_modes,
+            "weak_words": weak_words[:10],
+            "mastered_recent": [
+                {"id": r["id"], "word": r["word"], "translation": r["translation"], "cefr": r["cefr"]}
+                for r in mastered_recent[:8]
+            ],
+            "recent_sessions": recent_sessions,
+            "duo_leaderboard": duo_board,
+            "word_of_the_day": wotd,
+            "achievements": self.list_achievements(profile_id),
+        }
+
+    # ---------------- Lookup Cache ----------------
+
+    def get_cache(self, key: str, max_age_days: int = 30) -> Any | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT payload_json, updated_at FROM lookup_cache WHERE cache_key = ?", (key,)).fetchone()
+            if not row:
+                return None
+            try:
+                dt = datetime.strptime(row["updated_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) - dt > timedelta(days=max_age_days):
+                    return None
+                return json.loads(row["payload_json"])
+            except Exception:
+                return None
+
+    def set_cache(self, key: str, payload: Any) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO lookup_cache (cache_key, payload_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET payload_json=excluded.payload_json, updated_at=excluded.updated_at
+                """,
+                (key, json.dumps(payload, ensure_ascii=False), utc_now_iso()),
+            )
+
+    # ---------------- Export / Import & Backup ----------------
+
+    def export_vocabulary(self, profile_id: int) -> dict[str, Any]:
+        words = self.list_words(profile_id)
+        return {
+            "app": "LexiQuest",
+            "exported_at": utc_now_iso(),
+            "word_count": len(words),
+            "words": [
+                {
+                    "word": w["word"],
+                    "translation": w["translation"],
+                    "alt_translations": w["alt_translations"],
+                    "phonetic": w["phonetic"],
+                    "audio_url": w["audio_url"],
+                    "part_of_speech": w["part_of_speech"],
+                    "cefr": w["cefr"],
+                    "category": w["category"],
+                    "spelling_variants": w["spelling_variants"],
+                    "definition_en": w["definition_en"],
+                    "notes": w["notes"],
+                    "is_shared": w["is_shared"],
+                    "examples": [{"en": e["en"], "uk": e["uk"]} for e in w["examples"]],
+                }
+                for w in words
+            ],
+        }
+
+    def import_vocabulary(self, profile_id: int, words_list: list[dict[str, Any]], is_shared: bool = True) -> dict[str, int]:
+        added = 0
+        skipped = 0
+        for item in words_list:
+            if not isinstance(item, dict) or not item.get("word") or not item.get("translation"):
+                skipped += 1
+                continue
+            item_copy = dict(item)
+            item_copy.setdefault("is_shared", is_shared)
+            _, created = self.add_word(profile_id, item_copy)
+            if created:
+                added += 1
+            else:
+                skipped += 1
+        return {"added": added, "skipped": skipped}
+
+    def create_db_backup(self, tag: str = "manual") -> str:
+        backups_dir = self.db_path.parent / "backups"
+        backups_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest = backups_dir / f"lexiquest_{tag}_{stamp}.db"
+        with self._lock:
+            shutil.copy2(self.db_path, dest)
+        return str(dest)

@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="uk" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LexiQuest — Ігрове вивчення англійської</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand" id="brand-home" title="На головну">
+        <div class="brand-logo">LQ</div>
+        <div class="brand-text">
+          <div class="brand-name">LexiQuest</div>
+          <div class="brand-sub" id="sidebar-version">v1.0.0</div>
+        </div>
+      </div>
+
+      <!-- Active Profile Switcher Card -->
+      <button class="profile-switcher-btn" id="profile-switcher-btn" title="Перемкнути гравця">
+        <span class="profile-avatar" id="nav-avatar">🦁</span>
+        <div class="profile-meta">
+          <div class="profile-name" id="nav-profile-name">Гравець 1</div>
+          <div class="profile-lvl" id="nav-profile-lvl">Рівень 1 · Новачок</div>
+        </div>
+        <span class="profile-chevron">⇄</span>
+      </button>
+
+      <nav class="nav-list" id="nav-list">
+        <button class="nav-item active" data-route="dashboard">
+          <span class="nav-icon">🏠</span>
+          <span class="nav-label">Головна</span>
+        </button>
+        <button class="nav-item" data-route="game">
+          <span class="nav-icon">🎮</span>
+          <span class="nav-label">Ігрова Арена</span>
+          <span class="nav-badge" id="nav-due-badge" hidden>0</span>
+        </button>
+        <button class="nav-item" data-route="add">
+          <span class="nav-icon">✨</span>
+          <span class="nav-label">Додати слово</span>
+        </button>
+        <button class="nav-item" data-route="vocabulary">
+          <span class="nav-icon">📚</span>
+          <span class="nav-label">Словник</span>
+          <span class="nav-count" id="nav-words-count">0</span>
+        </button>
+        <button class="nav-item" data-route="stats">
+          <span class="nav-icon">📊</span>
+          <span class="nav-label">Статистика</span>
+        </button>
+        <button class="nav-item" data-route="settings">
+          <span class="nav-icon">⚙️</span>
+          <span class="nav-label">Профілі та Оновлення</span>
+          <span class="nav-dot" id="nav-update-dot" hidden title="Доступне оновлення!"></span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="mini-hud">
+          <div class="mini-hud-pill" title="Серія днів">
+            <span>🔥</span>
+            <strong id="hud-streak">0</strong>
+          </div>
+          <div class="mini-hud-pill" title="Іскри для підказок у грі">
+            <span>⚡</span>
+            <strong id="hud-sparks">120</strong>
+          </div>
+          <div class="mini-hud-pill" title="Досвід (XP)">
+            <span>✨</span>
+            <strong id="hud-xp">0</strong>
+          </div>
+        </div>
+        <div class="sidebar-quick-actions">
+          <button class="icon-btn" id="btn-toggle-theme" title="Змінити тему (Темна / Світла)">🌙</button>
+          <button class="icon-btn" id="btn-toggle-sound" title="Увімкнути / Вимкнути звук">🔊</button>
+          <button class="icon-btn" id="btn-quick-add" title="Швидко додати слово (N)">➕</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content Viewport -->
+    <div class="main-wrap">
+      <!-- Auto-Update Notification Banner (hidden until update found) -->
+      <div id="update-banner" class="update-banner" hidden>
+        <div class="update-banner-left">
+          <span class="update-pulse">🆕</span>
+          <div>
+            <strong id="update-banner-title">Доступне нове оновлення LexiQuest!</strong>
+            <div class="update-banner-sub" id="update-banner-sub"></div>
+          </div>
+        </div>
+        <div class="update-banner-actions">
+          <button class="btn btn-primary btn-sm" id="btn-banner-update">Оновити зараз</button>
+          <button class="btn btn-ghost btn-sm" id="btn-banner-dismiss">Пізніше</button>
+        </div>
+      </div>
+
+      <main class="main-content" id="main-content">
+        <div class="loading-splash">
+          <div class="spinner"></div>
+          <p>Завантаження LexiQuest...</p>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Global Modal Overlay -->
+  <div id="modal-root" class="modal-backdrop" hidden></div>
+
+  <!-- Toast Stack -->
+  <div id="toast-root" class="toast-root"></div>
+
+  <!-- Confetti Canvas -->
+  <canvas id="confetti-canvas" class="confetti-canvas"></canvas>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

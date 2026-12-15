@@ -1,0 +1,93 @@
+/**
+ * LexiQuest REST API client with active profile header tracking.
+ */
+
+let currentProfileId = null;
+
+export function setApiProfileId(id) {
+  currentProfileId = id ? Number(id) : null;
+  if (currentProfileId) {
+    try { localStorage.setItem('lq_profile_id', String(currentProfileId)); } catch {}
+  }
+}
+
+export function getStoredProfileId() {
+  if (currentProfileId) return currentProfileId;
+  try {
+    const v = localStorage.getItem('lq_profile_id');
+    return v && /^\d+$/.test(v) ? Number(v) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function request(path, options = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(options.headers || {}),
+  };
+  const pid = getStoredProfileId();
+  if (pid) headers['X-Profile-Id'] = String(pid);
+
+  const res = await fetch(path, {
+    ...options,
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Помилка запиту (${res.status})`);
+  }
+  return data;
+}
+
+export const api = {
+  bootstrap: () => request('/api/bootstrap'),
+  listProfiles: () => request('/api/profiles'),
+  createProfile: (payload) => request('/api/profiles', { method: 'POST', body: payload }),
+  updateProfile: (id, payload) => request(`/api/profiles/${id}`, { method: 'PUT', body: payload }),
+  deleteProfile: (id) => request(`/api/profiles/${id}`, { method: 'DELETE' }),
+  activateProfile: (id) => request(`/api/profiles/${id}/activate`, { method: 'POST', body: {} }),
+
+  listWords: (params = {}) => {
+    const q = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && String(v) !== '') q.set(k, String(v));
+    });
+    return request(`/api/words?${q.toString()}`);
+  },
+  getWord: (id) => request(`/api/words/${id}`),
+  addWord: (payload) => request('/api/words', { method: 'POST', body: payload }),
+  updateWord: (id, payload) => request(`/api/words/${id}`, { method: 'PUT', body: payload }),
+  deleteWord: (id) => request(`/api/words/${id}`, { method: 'DELETE' }),
+
+  listCategories: () => request('/api/categories'),
+  listPacks: () => request('/api/packs'),
+  installPack: (packId, isShared = true) => request(`/api/packs/${packId}/install`, { method: 'POST', body: { is_shared: isShared } }),
+
+  suggestSpellings: (query) => request(`/api/dictionary/suggest?q=${encodeURIComponent(query)}`),
+  lookupWord: (word, refresh = false, excludeSentences = []) =>
+    request('/api/dictionary/lookup', {
+      method: 'POST',
+      body: { word, refresh, exclude_sentences: excludeSentences },
+    }),
+
+  startGameSession: (opts) => request('/api/game/session/start', { method: 'POST', body: opts }),
+  submitAnswer: (payload) => request('/api/game/answer', { method: 'POST', body: payload }),
+  spendPowerup: (cost) => request('/api/game/powerup', { method: 'POST', body: { cost } }),
+  finishGameSession: (payload) => request('/api/game/session/finish', { method: 'POST', body: payload }),
+
+  getStats: () => request('/api/stats'),
+  exportVocab: () => request('/api/export'),
+  importVocab: (words, isShared = true) => request('/api/import', { method: 'POST', body: { words, is_shared: isShared } }),
+  createBackup: () => request('/api/backup', { method: 'POST', body: {} }),
+
+  getUpdateConfig: () => request('/api/updates/config'),
+  saveUpdateConfig: (cfg) => request('/api/updates/config', { method: 'PUT', body: cfg }),
+  checkUpdates: (override = {}) => request('/api/updates/check', { method: 'POST', body: override }),
+  applyUpdate: (payload = {}) => request('/api/updates/apply', { method: 'POST', body: payload }),
+  buildRelease: (payload = {}) => request('/api/updates/build-release', { method: 'POST', body: payload }),
+  restartServer: () => request('/api/system/restart', { method: 'POST', body: {} }),
+  saveAppSettings: (payload) => request('/api/settings/app', { method: 'PUT', body: payload }),
+};
