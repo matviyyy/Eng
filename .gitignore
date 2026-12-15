@@ -3,6 +3,8 @@ data/
 *.db
 *.db-wal
 *.db-shm
+.env
+*.key
 
 # Local release zip bundles
 releases/

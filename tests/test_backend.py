@@ -221,7 +221,7 @@ class LexiQuestTestSuite(unittest.TestCase):
         shutil.copytree(install_dir, rel_source_dir, ignore=shutil.ignore_patterns("data"))
         release_share = self.tmp_path / "shared_updates_folder"
         builder = UpdateManager(rel_source_dir, Database(self.tmp_path / "builder.db"))
-        bundle = builder.build_release_bundle(output_dir=release_share, new_version="1.2.0", changelog_note="Тестове оновлення")
+        bundle = builder.build_release_bundle(output_dir=release_share, new_version="1.9.9", changelog_note="Тестове оновлення")
         self.assertTrue(bundle["ok"])
         self.assertTrue(Path(bundle["zip_path"]).exists())
 
@@ -230,11 +230,11 @@ class LexiQuestTestSuite(unittest.TestCase):
         updater.save_config({"source_type": "folder", "source_value": str(release_share), "auto_update_enabled": True})
         chk = updater.check_for_updates()
         self.assertTrue(chk["update_available"], f"Update check failed: {chk}")
-        self.assertEqual(chk["latest_version"], "1.2.0")
+        self.assertEqual(chk["latest_version"], "1.9.9")
 
         applied = updater.apply_update(download_url=chk["download_url"], source_type="folder", expected_sha256=chk["sha256"])
         self.assertTrue(applied["ok"], f"Apply failed: {applied}")
-        self.assertEqual(applied["new_version"], "1.2.0")
+        self.assertEqual(applied["new_version"], "1.9.9")
         self.assertTrue(Path(applied["backup_path"]).exists())
 
         # Verify ALL data & progress survived 100% intact after update!
@@ -362,6 +362,182 @@ class LexiQuestTestSuite(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_06_reader_parsers_and_discovery_apis(self):
+        import base64
+        import io
+        import zipfile
+        from backend.reader_service import parse_uploaded_file
+
+        # 1) Test EPUB parser (pure stdlib ZIP + OPF + XHTML)
+        epub_buf = io.BytesIO()
+        with zipfile.ZipFile(epub_buf, "w") as zf:
+            zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>')
+            zf.writestr(
+                "OEBPS/content.opf",
+                '<?xml version="1.0"?><package><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Sample EPUB</dc:title><dc:creator>Jane Doe</dc:creator></metadata>'
+                '<manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                '<spine><itemref idref="ch1"/></spine></package>',
+            )
+            zf.writestr("OEBPS/ch1.xhtml", "<html><head><title>Chapter One</title></head><body><p>Curiosity is the compass that guides every lifelong learner through unfamiliar territory every single day.</p></body></html>")
+        parsed_epub = parse_uploaded_file("sample.epub", epub_buf.getvalue())
+        self.assertEqual(parsed_epub["title"], "Sample EPUB")
+        self.assertEqual(parsed_epub["author"], "Jane Doe")
+        self.assertEqual(parsed_epub["format"], "epub")
+        self.assertGreater(parsed_epub["total_words"], 10)
+
+        # 2) Test FB2 parser
+        fb2_xml = b'<?xml version="1.0" encoding="utf-8"?><FictionBook><description><title-info><author><first-name>Arthur</first-name><last-name>Doyle</last-name></author><book-title>FB2 Story</book-title></title-info></description><body><section><title><p>Part 1</p></title><p>Sherlock Holmes observed the dusty footsteps near the quiet fireplace with remarkable precision.</p></section></body></FictionBook>'
+        parsed_fb2 = parse_uploaded_file("story.fb2", fb2_xml)
+        self.assertEqual(parsed_fb2["title"], "FB2 Story")
+        self.assertEqual(parsed_fb2["author"], "Arthur Doyle")
+        self.assertEqual(len(parsed_fb2["chapters"]), 1)
+
+        # 3) Test DOCX & SRT parsers
+        docx_buf = io.BytesIO()
+        with zipfile.ZipFile(docx_buf, "w") as zf:
+            zf.writestr("word/document.xml", '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Reading authentic English stories builds deep intuition for grammar and vocabulary.</w:t></w:r></w:p></w:body></w:document>')
+        parsed_docx = parse_uploaded_file("notes.docx", docx_buf.getvalue())
+        self.assertEqual(parsed_docx["format"], "docx")
+        self.assertGreater(parsed_docx["total_words"], 8)
+
+        srt_raw = b"1\n00:00:01,000 --> 00:00:04,000\nNever take good moments for granted.\n\n2\n00:00:05,000 --> 00:00:08,000\nEvery small step counts.\n"
+        parsed_srt = parse_uploaded_file("movie.srt", srt_raw)
+        self.assertEqual(parsed_srt["format"], "srt")
+        self.assertIn("Never take good moments", parsed_srt["chapters"][0]["paragraphs"][0])
+
+        # 4) Test HTTP endpoints for Books, Inline Phrase Lookup, Context Save, Video Clips & Trivia
+        server, _ = create_server(APP_ROOT, port=0, host="127.0.0.1", db_path=self.db_path)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            def call(method, path, payload=None):
+                data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                req = urllib.request.Request(base + path, data=data, method=method, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+
+            st, up = call("POST", "/api/books/upload", {
+                "filename": "sample.epub",
+                "content_base64": base64.b64encode(epub_buf.getvalue()).decode("ascii"),
+            })
+            self.assertEqual(st, 201)
+            bid = up["book"]["id"]
+
+            st, prog = call("POST", f"/api/books/{bid}/progress", {"chapter_index": 0, "page_index": 1, "scroll_pct": 42.5})
+            self.assertEqual(st, 200)
+            self.assertEqual(prog["progress"]["page_index"], 1)
+
+            st, lkp = call("POST", "/api/reader/lookup", {
+                "text": "take for granted",
+                "context_sentence": "People often take for granted the quiet support of their closest friends.",
+                "book_id": bid,
+            })
+            self.assertEqual(st, 200)
+            self.assertTrue(lkp["is_phrase"])
+            self.assertTrue(lkp["translation"])
+
+            st, saved = call("POST", "/api/reader/quick-save", {
+                "text": "lifelong",
+                "translation": "довічний",
+                "context_sentence": "Curiosity is the compass that guides every lifelong learner through unfamiliar territory.",
+                "category": "Читалка",
+                "book_id": bid,
+            })
+            self.assertEqual(st, 201)
+            self.assertEqual(len(saved["word"]["examples"]), 3)
+            self.assertIn("Curiosity is the compass", saved["word"]["examples"][0]["en"])
+
+            st, vid = call("GET", "/api/video-clips?word=resilient")
+            self.assertEqual(st, 200)
+            self.assertIn("youglish_urls", vid)
+            self.assertIn("us", vid["youglish_urls"])
+
+            st, trv = call("POST", "/api/discover/trivia/complete", {"correct": 5, "total": 5})
+            self.assertEqual(st, 200)
+            self.assertGreater(trv["xp_earned"], 0)
+
+            st, dl = call("DELETE", f"/api/books/{bid}")
+            self.assertEqual(st, 200)
+            self.assertTrue(dl["deleted"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_07_grammar_academy_generator_languagetool_and_bundle_privacy(self):
+        import zipfile
+        from backend.grammar_data import GRAMMAR_TOPICS
+        from backend.grammar_engine import generate_exercises, normalize_grammar_answer
+
+        # 1) Every single one of the 24 A1-C1 topics must generate clean procedural drills!
+        self.assertGreaterEqual(len(GRAMMAR_TOPICS), 24)
+        for t in GRAMMAR_TOPICS:
+            items = generate_exercises(t["id"], count=5, mode="mixed")
+            self.assertGreaterEqual(len(items), 3, f"Too few items for {t['id']}")
+            for it in items:
+                self.assertTrue(it["prompt"])
+                self.assertTrue(it["answer"])
+                self.assertTrue(it["explanation_uk"])
+
+        self.assertEqual(normalize_grammar_answer("She does not work"), normalize_grammar_answer("she doesn't work!"))
+
+        # 2) HTTP API E2E: topics, procedural generator, live LanguageTool sentence check, mastery completion
+        server, _ = create_server(APP_ROOT, port=0, host="127.0.0.1", db_path=self.db_path)
+        port = server.server_address[1]
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            def call(method, path, payload=None):
+                data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                req = urllib.request.Request(base + path, data=data, method=method, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+
+            st, t_res = call("GET", "/api/grammar/topics")
+            self.assertEqual(st, 200)
+            self.assertEqual(t_res["summary"]["total_topics"], len(GRAMMAR_TOPICS))
+
+            st, ex_res = call("POST", "/api/grammar/exercises", {"topic_id": "present_perfect_vs_past_simple", "count": 6, "mode": "mixed"})
+            self.assertEqual(st, 200)
+            self.assertEqual(len(ex_res["exercises"]), 6)
+
+            st, chk = call("POST", "/api/grammar/check-sentence", {
+                "sentence": "She don't like coffee yesterday.",
+                "topic_id": "past_simple",
+                "include_ai": False,
+            })
+            self.assertEqual(st, 200)
+            self.assertIn("corrected", chk)
+            if chk["source"] == "languagetool":
+                self.assertGreater(len(chk["issues"]), 0)
+
+            st, fin = call("POST", "/api/grammar/complete", {
+                "results": [{"topic_id": "present_simple", "is_correct": True} for _ in range(5)],
+            })
+            self.assertEqual(st, 200)
+            self.assertGreater(fin["xp_earned"], 0)
+            self.assertGreaterEqual(fin["progress_map"]["present_simple"]["mastery_pct"], 80)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # 3) Privacy check: release .zip MUST NEVER include data/, .db, or any saved API keys!
+        self.db.set_app_setting("vocaflare_api_key", "SECRET_VF_123")
+        self.db.set_app_setting("ai_api_key", "SECRET_AI_456")
+        out_dir = self.tmp_path / "privacy_release"
+        updater = UpdateManager(APP_ROOT, self.db)
+        bundle = updater.build_release_bundle(output_dir=out_dir)
+        self.assertTrue(bundle["ok"])
+        with zipfile.ZipFile(bundle["zip_path"], "r") as zf:
+            names = zf.namelist()
+            self.assertFalse(any(n.startswith("data/") or n.endswith(".db") for n in names))
+            for fn in names:
+                raw = zf.read(fn)
+                self.assertNotIn(b"SECRET_VF_123", raw)
+                self.assertNotIn(b"SECRET_AI_456", raw)
 
 
 if __name__ == "__main__":

@@ -253,6 +253,47 @@ class Database:
                     state_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS books (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL DEFAULT '',
+                    source_type TEXT NOT NULL DEFAULT 'upload',
+                    source_id TEXT NOT NULL DEFAULT '',
+                    format TEXT NOT NULL DEFAULT 'txt',
+                    cover_url TEXT NOT NULL DEFAULT '',
+                    language TEXT NOT NULL DEFAULT 'en',
+                    chapters_json TEXT NOT NULL DEFAULT '[]',
+                    total_words INTEGER NOT NULL DEFAULT 0,
+                    total_chapters INTEGER NOT NULL DEFAULT 1,
+                    owner_profile_id INTEGER NOT NULL DEFAULT 1,
+                    is_shared INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS reading_progress (
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                    chapter_index INTEGER NOT NULL DEFAULT 0,
+                    page_index INTEGER NOT NULL DEFAULT 0,
+                    scroll_pct REAL NOT NULL DEFAULT 0.0,
+                    words_looked_up INTEGER NOT NULL DEFAULT 0,
+                    words_saved INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, book_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS grammar_progress (
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    topic_id TEXT NOT NULL,
+                    mastery_pct INTEGER NOT NULL DEFAULT 0,
+                    exercises_done INTEGER NOT NULL DEFAULT 0,
+                    exercises_correct INTEGER NOT NULL DEFAULT 0,
+                    streak INTEGER NOT NULL DEFAULT 0,
+                    last_practiced_at TEXT,
+                    next_review_at TEXT,
+                    PRIMARY KEY (profile_id, topic_id)
+                );
                 """
             )
             self._migrate_schema_conn(conn)
@@ -1597,3 +1638,292 @@ class Database:
         with self._lock:
             shutil.copy2(self.db_path, dest)
         return str(dest)
+
+    # ------------------------------------------------------------------
+    # Books & Interactive Reader Library
+    # ------------------------------------------------------------------
+
+    def list_books(self, profile_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT b.id, b.title, b.author, b.source_type, b.source_id, b.format,
+                       b.cover_url, b.language, b.total_words, b.total_chapters,
+                       b.owner_profile_id, b.is_shared, b.created_at,
+                       COALESCE(rp.chapter_index, 0) AS chapter_index,
+                       COALESCE(rp.page_index, 0) AS page_index,
+                       COALESCE(rp.scroll_pct, 0.0) AS scroll_pct,
+                       COALESCE(rp.words_looked_up, 0) AS words_looked_up,
+                       COALESCE(rp.words_saved, 0) AS words_saved,
+                       rp.updated_at AS last_read_at
+                FROM books b
+                LEFT JOIN reading_progress rp
+                  ON rp.book_id = b.id AND rp.profile_id = ?
+                WHERE b.is_shared = 1 OR b.owner_profile_id = ?
+                ORDER BY COALESCE(rp.updated_at, b.created_at) DESC
+                """,
+                (profile_id, profile_id),
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["is_shared"] = bool(d["is_shared"])
+                result.append(d)
+            return result
+
+    def get_book(self, book_id: int, profile_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT b.*,
+                       COALESCE(rp.chapter_index, 0) AS chapter_index,
+                       COALESCE(rp.page_index, 0) AS page_index,
+                       COALESCE(rp.scroll_pct, 0.0) AS scroll_pct,
+                       COALESCE(rp.words_looked_up, 0) AS words_looked_up,
+                       COALESCE(rp.words_saved, 0) AS words_saved,
+                       rp.updated_at AS last_read_at
+                FROM books b
+                LEFT JOIN reading_progress rp
+                  ON rp.book_id = b.id AND rp.profile_id = ?
+                WHERE b.id = ?
+                """,
+                (profile_id, book_id),
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["chapters"] = json.loads(d.pop("chapters_json", "[]") or "[]")
+            d["is_shared"] = bool(d["is_shared"])
+            return d
+
+    def create_book(self, profile_id: int, payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        now = utc_now_iso()
+        source_type = (payload.get("source_type") or "upload").strip()
+        source_id = str(payload.get("source_id") or "").strip()
+        chapters = payload.get("chapters") or []
+        with self._lock, self.connect() as conn:
+            if source_id:
+                existing = conn.execute(
+                    "SELECT id FROM books WHERE source_type = ? AND source_id = ?",
+                    (source_type, source_id),
+                ).fetchone()
+                if existing:
+                    book = self.get_book(int(existing["id"]), profile_id)
+                    return book or {"id": int(existing["id"])}, False
+
+            cur = conn.execute(
+                """
+                INSERT INTO books (
+                    title, author, source_type, source_id, format, cover_url,
+                    language, chapters_json, total_words, total_chapters,
+                    owner_profile_id, is_shared, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    (payload.get("title") or "Без назви").strip(),
+                    (payload.get("author") or "").strip(),
+                    source_type,
+                    source_id,
+                    (payload.get("format") or "txt").strip().lower(),
+                    (payload.get("cover_url") or "").strip(),
+                    (payload.get("language") or "en").strip(),
+                    json.dumps(chapters, ensure_ascii=False),
+                    int(payload.get("total_words") or 0),
+                    max(1, len(chapters)),
+                    profile_id,
+                    1 if payload.get("is_shared", True) else 0,
+                    now,
+                ),
+            )
+            bid = int(cur.lastrowid)
+        return self.get_book(bid, profile_id) or {"id": bid}, True
+
+    def delete_book(self, book_id: int) -> bool:
+        with self._lock, self.connect() as conn:
+            cur = conn.execute("DELETE FROM books WHERE id = ?", (book_id,))
+            return cur.rowcount > 0
+
+    def save_reading_progress(
+        self,
+        profile_id: int,
+        book_id: int,
+        chapter_index: int = 0,
+        page_index: int = 0,
+        scroll_pct: float = 0.0,
+        looked_up_delta: int = 0,
+        saved_delta: int = 0,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._lock, self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO reading_progress (
+                    profile_id, book_id, chapter_index, page_index, scroll_pct,
+                    words_looked_up, words_saved, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id, book_id) DO UPDATE SET
+                    chapter_index = excluded.chapter_index,
+                    page_index = excluded.page_index,
+                    scroll_pct = excluded.scroll_pct,
+                    words_looked_up = reading_progress.words_looked_up + ?,
+                    words_saved = reading_progress.words_saved + ?,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    profile_id,
+                    book_id,
+                    max(0, int(chapter_index)),
+                    max(0, int(page_index)),
+                    max(0.0, min(100.0, float(scroll_pct))),
+                    max(0, int(looked_up_delta)),
+                    max(0, int(saved_delta)),
+                    now,
+                    max(0, int(looked_up_delta)),
+                    max(0, int(saved_delta)),
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM reading_progress WHERE profile_id = ? AND book_id = ?",
+                (profile_id, book_id),
+            ).fetchone()
+            return dict(row) if row else {}
+
+    def get_known_words_map(self, profile_id: int) -> dict[str, dict[str, Any]]:
+        """Lightweight map of profile's visible vocabulary for Reader & Discovery highlighting."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT w.id, w.word, w.word_lower, w.translation, w.cefr,
+                       COALESCE(p.mastery_level, 0) AS mastery_level
+                FROM words w
+                LEFT JOIN user_word_progress p
+                  ON p.word_id = w.id AND p.profile_id = ?
+                WHERE w.is_shared = 1 OR w.owner_profile_id = ?
+                """,
+                (profile_id, profile_id),
+            ).fetchall()
+            out: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                out[r["word_lower"]] = {
+                    "id": int(r["id"]),
+                    "word": r["word"],
+                    "translation": r["translation"],
+                    "cefr": r["cefr"],
+                    "mastery_level": int(r["mastery_level"]),
+                }
+            return out
+
+    def award_discovery_xp(self, profile_id: int, xp_amount: int) -> dict[str, Any]:
+        """Awards XP from Open Trivia / Discovery without altering FSRS word progress."""
+        xp_gain = max(0, min(200, int(xp_amount)))
+        with self._lock, self.connect() as conn:
+            if xp_gain > 0:
+                conn.execute("UPDATE profiles SET xp = xp + ? WHERE id = ?", (xp_gain, profile_id))
+                conn.execute(
+                    """
+                    INSERT INTO daily_activity (profile_id, study_date, xp_earned)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(profile_id, study_date) DO UPDATE SET
+                        xp_earned = daily_activity.xp_earned + ?
+                    """,
+                    (profile_id, date.today().isoformat(), xp_gain, xp_gain),
+                )
+        return self.get_profile(profile_id) or {}
+
+    # ------------------------------------------------------------------
+    # Grammar Academy Progress & Spaced Review
+    # ------------------------------------------------------------------
+
+    def get_grammar_progress_map(self, profile_id: int) -> dict[str, dict[str, Any]]:
+        now_iso = utc_now_iso()
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM grammar_progress WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchall()
+            out: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                d = dict(r)
+                nrev = d.get("next_review_at")
+                d["is_due"] = bool(nrev and nrev <= now_iso)
+                done = int(d.get("exercises_done") or 0)
+                corr = int(d.get("exercises_correct") or 0)
+                d["accuracy_pct"] = round((corr / done) * 100) if done > 0 else 0
+                out[d["topic_id"]] = d
+            return out
+
+    def record_grammar_session(
+        self,
+        profile_id: int,
+        topic_results: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Updates mastery & spaced review for practiced grammar topics and awards XP."""
+        now = datetime.now(timezone.utc)
+        now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        grouped: dict[str, list[bool]] = {}
+        total_correct = 0
+        total_items = 0
+
+        for r in topic_results:
+            tid = str(r.get("topic_id") or "").strip()
+            if not tid:
+                continue
+            ok = bool(r.get("is_correct"))
+            grouped.setdefault(tid, []).append(ok)
+            total_items += 1
+            if ok:
+                total_correct += 1
+
+        with self._lock, self.connect() as conn:
+            for tid, outcomes in grouped.items():
+                done_delta = len(outcomes)
+                corr_delta = sum(1 for x in outcomes if x)
+                acc_now = corr_delta / max(1, done_delta)
+                row = conn.execute(
+                    "SELECT * FROM grammar_progress WHERE profile_id = ? AND topic_id = ?",
+                    (profile_id, tid),
+                ).fetchone()
+                prev_mastery = int(row["mastery_pct"]) if row else 0
+                prev_streak = int(row["streak"]) if row else 0
+
+                if acc_now >= 0.8:
+                    new_streak = prev_streak + 1
+                    new_mastery = min(100, max(prev_mastery + 22, round(acc_now * 100)))
+                    interval_days = [1, 3, 7, 14, 30][min(4, new_streak - 1)]
+                elif acc_now >= 0.5:
+                    new_streak = max(1, prev_streak)
+                    new_mastery = min(90, max(prev_mastery + 10, round(acc_now * 85)))
+                    interval_days = 1
+                else:
+                    new_streak = 0
+                    new_mastery = max(15, prev_mastery - 10)
+                    interval_days = 0.25  # review again in 6 hours
+
+                next_rev = (now + timedelta(days=interval_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                conn.execute(
+                    """
+                    INSERT INTO grammar_progress (
+                        profile_id, topic_id, mastery_pct, exercises_done,
+                        exercises_correct, streak, last_practiced_at, next_review_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(profile_id, topic_id) DO UPDATE SET
+                        mastery_pct = excluded.mastery_pct,
+                        exercises_done = grammar_progress.exercises_done + excluded.exercises_done,
+                        exercises_correct = grammar_progress.exercises_correct + excluded.exercises_correct,
+                        streak = excluded.streak,
+                        last_practiced_at = excluded.last_practiced_at,
+                        next_review_at = excluded.next_review_at
+                    """,
+                    (profile_id, tid, new_mastery, done_delta, corr_delta, new_streak, now_iso, next_rev),
+                )
+
+        xp_earned = total_correct * 6 + (15 if total_items >= 4 and (total_correct / max(1, total_items)) >= 0.8 else 0)
+        prof = self.award_discovery_xp(profile_id, xp_earned)
+        return {
+            "xp_earned": xp_earned,
+            "total_items": total_items,
+            "total_correct": total_correct,
+            "accuracy_pct": round((total_correct / max(1, total_items)) * 100) if total_items else 0,
+            "profile": prof,
+            "progress_map": self.get_grammar_progress_map(profile_id),
+        }

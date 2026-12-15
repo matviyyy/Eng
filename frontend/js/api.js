@@ -93,4 +93,47 @@ export const api = {
   buildRelease: (payload = {}) => request('/api/updates/build-release', { method: 'POST', body: payload }),
   restartServer: () => request('/api/system/restart', { method: 'POST', body: {} }),
   saveAppSettings: (payload) => request('/api/settings/app', { method: 'PUT', body: payload }),
+
+  // Reader, Gutendex, Discovery, Trivia & Native Video Pronunciation
+  listBooks: () => request('/api/books'),
+  getBook: (id) => request(`/api/books/${id}`),
+  uploadBook: (payload) => request('/api/books/upload', { method: 'POST', body: payload }),
+  deleteBook: (id) => request(`/api/books/${id}`, { method: 'DELETE' }),
+  saveBookProgress: (id, payload) => request(`/api/books/${id}/progress`, { method: 'POST', body: payload }),
+
+  searchGutendex: (params = {}) => {
+    const q = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && String(v) !== '') q.set(k, String(v));
+    });
+    return request(`/api/gutendex/search?${q.toString()}`);
+  },
+  downloadGutendexBook: (payload) => request('/api/books/gutendex', { method: 'POST', body: payload }),
+
+  inlineLookup: (payload) => request('/api/reader/lookup', { method: 'POST', body: payload }),
+  quickSaveFromContext: (payload) => request('/api/reader/quick-save', { method: 'POST', body: payload }),
+  getKnownWords: () => request('/api/reader/known-words'),
+
+  getProverbs: (count = 6, refresh = false) =>
+    request(`/api/discover/proverbs?count=${count}&refresh=${refresh ? '1' : '0'}`),
+  getFunFacts: (count = 4) => request(`/api/discover/facts?count=${count}`),
+  getTriviaCategories: () => request('/api/discover/trivia/categories'),
+  getTriviaQuestions: (params = {}) => {
+    const q = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && String(v) !== '') q.set(k, String(v));
+    });
+    return request(`/api/discover/trivia/questions?${q.toString()}`);
+  },
+  completeTrivia: (correct, total) =>
+    request('/api/discover/trivia/complete', { method: 'POST', body: { correct, total } }),
+
+  getVideoClips: (word) => request(`/api/video-clips?word=${encodeURIComponent(word)}`),
+
+  // Grammar Academy (A1-C1 Rules, Procedural Generator, LanguageTool & Optional AI Tutor)
+  listGrammarTopics: () => request('/api/grammar/topics'),
+  getGrammarTopic: (topicId) => request(`/api/grammar/topics/${encodeURIComponent(topicId)}`),
+  generateGrammarExercises: (payload) => request('/api/grammar/exercises', { method: 'POST', body: payload }),
+  checkGrammarSentence: (payload) => request('/api/grammar/check-sentence', { method: 'POST', body: payload }),
+  completeGrammarSession: (results) => request('/api/grammar/complete', { method: 'POST', body: { results } }),
 };

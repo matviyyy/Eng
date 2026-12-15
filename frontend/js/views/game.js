@@ -14,6 +14,7 @@
 import { api } from '../api.js';
 import { floatXp, launchConfetti, sfx, speakEnglish } from '../audio.js';
 import { esc, formatNextReview, GAME_MODE_NAMES, highlightWord, levenshtein } from '../utils.js';
+import { openVideoPronunciationModal } from '../video_modal.js';
 
 const ALL_MODES = ['choice', 'cloze', 'letter_forge', 'sentence_architect', 'audio_radar', 'spell_recall', 'speed_match'];
 
@@ -661,6 +662,7 @@ function runQuestLoop(container, app, run) {
         <div style="display:flex; flex-direction:column; gap:8px; flex-shrink:0;">
           <button class="btn btn-primary" id="btn-next-round">Далі →</button>
           <button class="btn btn-ghost btn-sm" id="btn-replay-fb">🔊 Вимова</button>
+          <button class="btn btn-ghost btn-sm" id="btn-video-fb">🎬 Відео</button>
         </div>
       </div>
     `;
@@ -668,6 +670,9 @@ function runQuestLoop(container, app, run) {
     fbEl.querySelector('#btn-next-round')?.addEventListener('click', advance);
     fbEl.querySelector('#btn-replay-fb')?.addEventListener('click', () => {
       speakEnglish(ex ? ex.en : r.word, { audioUrl: ex ? '' : r.audio_url });
+    });
+    fbEl.querySelector('#btn-video-fb')?.addEventListener('click', () => {
+      openVideoPronunciationModal(r.word, app);
     });
 
     activeKeyHandler = (e) => {
@@ -720,10 +725,11 @@ function runQuestLoop(container, app, run) {
       <div style="text-align:center; margin-bottom:18px;">
         <div class="chip chip-sky" style="margin-bottom:10px;">✨ Нове слово для вивчення</div>
         <div class="game-prompt-big">${esc(r.word)}</div>
-        <div style="display:flex; justify-content:center; gap:10px; align-items:center; margin-top:6px;">
+        <div style="display:flex; justify-content:center; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px;">
           ${r.phonetic ? `<span style="color:var(--text-secondary); font-size:15px;">${esc(r.phonetic)}</span>` : ''}
           <button class="btn btn-secondary btn-sm" id="disc-speak">🔊 Озвучити</button>
           <button class="btn btn-ghost btn-sm" id="disc-slow">🐢 Повільно</button>
+          <button class="btn btn-ghost btn-sm" id="disc-video">🎬 Відео з носієм</button>
         </div>
         <div style="font-size:22px; font-weight:700; color:var(--emerald); margin-top:12px;">${esc(r.translation)}</div>
         ${r.alt_translations?.length ? `<div style="font-size:13px; color:var(--text-secondary); margin-top:4px;">Також: ${esc(r.alt_translations.join(', '))}</div>` : ''}
@@ -755,6 +761,7 @@ function runQuestLoop(container, app, run) {
 
     el.querySelector('#disc-speak')?.addEventListener('click', () => speakEnglish(r.word, { audioUrl: r.audio_url }));
     el.querySelector('#disc-slow')?.addEventListener('click', () => speakEnglish(r.word, { slow: true }));
+    el.querySelector('#disc-video')?.addEventListener('click', () => openVideoPronunciationModal(r.word, app));
     el.querySelectorAll('[data-say-ex]').forEach((btn) => {
       btn.addEventListener('click', () => speakEnglish(examples[Number(btn.dataset.sayEx)]?.en));
     });

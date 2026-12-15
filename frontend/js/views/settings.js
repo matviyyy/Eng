@@ -216,6 +216,48 @@ export async function renderSettingsView(container, app) {
           </div>
         </div>
       </div>
+
+      <!-- 4. Native Video Pronunciation API (Optional VocaFlare Key) -->
+      <div class="card" style="margin-top:20px;">
+        <div class="card-title">
+          <span>🎬 Відео-вимова від носіїв (YouGlish + VocaFlare Clips)</span>
+          <span class="chip ${app.state.videoConfig?.vocaflare_configured ? 'chip-emerald' : 'chip-accent'}">
+            ${app.state.videoConfig?.vocaflare_configured ? '✓ VocaFlare підключено' : 'YouGlish працює без ключа'}
+          </span>
+        </div>
+        <p style="font-size:13px; color:var(--text-secondary); margin-bottom:12px;">
+          Вбудований плеєр <strong>YouGlish</strong> (акценти US / UK / AUS) працює одразу <strong>без API-ключа</strong>.
+          За бажанням ти можеш додатково вставити безкоштовний ключ <a href="https://clips.vocaflare.com/" target="_blank" rel="noopener" style="color:var(--accent); font-weight:600;">VocaFlare Clips API</a> — знайдені YouTube-кліпи назавжди кешуватимуться у локальній базі, щоб не витрачати денний ліміт!
+        </p>
+        <form id="vf-key-form" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+          <input class="input" id="vf-api-key" type="password" style="flex:1; min-width:240px;"
+            placeholder="${app.state.videoConfig?.vocaflare_configured ? '•••••••••••••••• (введи новий ключ або залиш порожнім, щоб очистити)' : 'Встав безкоштовний VocaFlare API key (необов\'язково)...'}" />
+          <button class="btn btn-primary btn-sm" type="submit">💾 Зберегти ключ</button>
+        </form>
+      </div>
+
+      <!-- 5. Optional Free AI Grammar Tutor (Gemini / Groq) -->
+      <div class="card" style="margin-top:20px;">
+        <div class="card-title">
+          <span>🤖 AI-репетитор для Граматики (опціонально — Gemini або Groq)</span>
+          <span class="chip ${app.state.aiConfig?.configured ? 'chip-emerald' : 'chip-accent'}">
+            ${app.state.aiConfig?.configured ? `✓ Підключено (${esc((app.state.aiConfig.provider || 'gemini').toUpperCase())})` : 'LanguageTool працює без ключа'}
+          </span>
+        </div>
+        <p style="font-size:13px; color:var(--text-secondary); margin-bottom:12px;">
+          Базова перевірка речень (<strong>LanguageTool</strong>) і генератор вправ працюють <strong>повністю без ключів</strong>.
+          За бажанням ти можеш додати безкоштовний API-ключ <strong>Google Gemini</strong> або <strong>Groq</strong> — це відкриє AI-генерацію вправ на базі твоїх власних слів та природний парафраз від носія. Ключ зберігається лише локально у твоїй базі <code>data/lexiquest.db</code> і ніколи не потрапляє в оновлення чи GitHub!
+        </p>
+        <form id="ai-key-form" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+          <select class="select" id="ai-provider" style="width:170px;">
+            <option value="gemini" ${(app.state.aiConfig?.provider || 'gemini') === 'gemini' ? 'selected' : ''}>Google Gemini (Free)</option>
+            <option value="groq" ${app.state.aiConfig?.provider === 'groq' ? 'selected' : ''}>Groq Llama (Free)</option>
+          </select>
+          <input class="input" id="ai-api-key" type="password" style="flex:1; min-width:220px;"
+            placeholder="${app.state.aiConfig?.configured ? '•••••••••••••••• (введи новий або залиш порожнім, щоб очистити)' : 'Встав API-ключ Gemini або Groq (необов\'язково)...'}" />
+          <button class="btn btn-primary btn-sm" type="submit">💾 Зберегти</button>
+        </form>
+      </div>
     `;
 
     bindEvents();
@@ -490,6 +532,27 @@ export async function renderSettingsView(container, app) {
     });
 
     container.querySelector('#btn-restart-app')?.addEventListener('click', () => app.triggerRestart());
+
+    container.querySelector('#vf-key-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const key = container.querySelector('#vf-api-key').value.trim();
+      const res = await api.saveAppSettings({ vocaflare_api_key: key });
+      app.state.videoConfig = res.video_config || { vocaflare_configured: Boolean(key) };
+      sfx.correct(2);
+      app.toast(key ? 'Ключ VocaFlare збережено! Кліпи будуть кешуватись локально.' : 'Ключ VocaFlare очищено (використовується YouGlish).', 'ok');
+      render();
+    });
+
+    container.querySelector('#ai-key-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const provider = container.querySelector('#ai-provider').value;
+      const key = container.querySelector('#ai-api-key').value.trim();
+      const res = await api.saveAppSettings({ ai_provider: provider, ai_api_key: key });
+      app.state.aiConfig = res.ai_config || { provider, configured: Boolean(key) };
+      sfx.correct(2);
+      app.toast(key ? `AI-репетитор (${provider.toUpperCase()}) активовано!` : 'AI-ключ очищено (працює безкоштовний LanguageTool).', 'ok');
+      render();
+    });
   }
 
   function bindApplyBtn() {
@@ -521,7 +584,7 @@ export function openProfileEditorModal(existing, app, onSaved) {
     <form id="pe-form" style="display:flex; flex-direction:column; gap:14px;">
       <div>
         <label class="label">Ім'я гравця</label>
-        <input class="input" id="pe-name" value="${esc(existing?.name || '')}" placeholder="Наприклад: Матвій або Аня" required />
+        <input class="input" id="pe-name" value="${esc(existing?.name || '')}" placeholder="Наприклад: Олександр або Марія" required />
       </div>
       <div>
         <label class="label">Обери аватар</label>

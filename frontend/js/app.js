@@ -7,7 +7,10 @@ import { configureAudio, sfx } from './audio.js';
 import { esc } from './utils.js';
 import { renderAddWordView } from './views/add_word.js';
 import { renderDashboardView } from './views/dashboard.js';
+import { renderDiscoverView } from './views/discover.js';
 import { cleanupGameListeners, renderGameView } from './views/game.js';
+import { renderGrammarView } from './views/grammar.js';
+import { cleanupReaderListeners, renderReaderView } from './views/reader.js';
 import { openProfileEditorModal, renderSettingsView } from './views/settings.js';
 import { renderStatsView } from './views/stats.js';
 import { renderVocabularyView } from './views/vocabulary.js';
@@ -116,6 +119,8 @@ class LexiQuestApp {
       this.state.updateConfig = data.update_config || null;
       this.state.network = data.network || null;
       this.state.activeGame = data.active_game || null;
+      this.state.videoConfig = data.video_config || { vocaflare_configured: false };
+      this.state.aiConfig = data.ai_config || { provider: 'gemini', configured: false };
       if (data.profile) {
         setApiProfileId(data.profile.id);
         this.updateProfileState(data.profile);
@@ -220,6 +225,7 @@ class LexiQuestApp {
 
   async navigate(route, params = {}) {
     cleanupGameListeners();
+    cleanupReaderListeners();
     this.route = route;
     document.querySelectorAll('#nav-list .nav-item').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.route === route);
@@ -232,6 +238,12 @@ class LexiQuestApp {
       await renderDashboardView(main, this);
     } else if (route === 'game') {
       await renderGameView(main, this, params);
+    } else if (route === 'grammar') {
+      await renderGrammarView(main, this, params);
+    } else if (route === 'reader') {
+      await renderReaderView(main, this, params);
+    } else if (route === 'discover') {
+      await renderDiscoverView(main, this, params);
     } else if (route === 'add') {
       await renderAddWordView(main, this, params);
     } else if (route === 'vocabulary') {

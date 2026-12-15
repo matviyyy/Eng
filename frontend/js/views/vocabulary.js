@@ -5,6 +5,7 @@
 import { api } from '../api.js';
 import { sfx, speakEnglish } from '../audio.js';
 import { esc, formatNextReview, highlightWord, masteryDotsHtml, masteryLabel, retrievabilityBadgeHtml } from '../utils.js';
+import { openVideoPronunciationModal } from '../video_modal.js';
 
 export async function renderVocabularyView(container, app, params = {}) {
   let activeTab = 'words'; // 'words' | 'packs'
@@ -186,6 +187,7 @@ export async function renderVocabularyView(container, app, params = {}) {
                     <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
                       <span class="word-card-en">${esc(w.word)}</span>
                       <button class="icon-btn" style="width:28px; height:28px; font-size:13px;" data-say="${w.id}" title="Озвучити">🔊</button>
+                      <button class="icon-btn" style="width:28px; height:28px; font-size:13px;" data-vid="${w.id}" title="Відео-вимова від носіїв">🎬</button>
                       <button class="icon-btn" style="width:28px; height:28px; font-size:13px;" data-fav="${w.id}" title="В обране">${w.is_favorite ? '⭐' : '☆'}</button>
                     </div>
                     <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">
@@ -259,6 +261,13 @@ export async function renderVocabularyView(container, app, params = {}) {
       b.addEventListener('click', () => {
         const w = wordsCache.find((x) => x.id === Number(b.dataset.say));
         if (w) speakEnglish(w.word, { audioUrl: w.audio_url });
+      });
+    });
+
+    slot.querySelectorAll('[data-vid]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const w = wordsCache.find((x) => x.id === Number(b.dataset.vid));
+        if (w) openVideoPronunciationModal(w.word, app);
       });
     });
 

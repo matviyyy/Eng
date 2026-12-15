@@ -1431,3 +1431,369 @@ button {
   .main-content { padding: 18px 14px 40px; }
   .options-grid, .match-grid { grid-template-columns: 1fr; }
 }
+
+
+/* ==========================================================================
+   STAGE 1: INTERACTIVE READER, DISCOVERY HUB & NATIVE VIDEO PRONUNCIATION
+   ========================================================================== */
+
+/* Interactive Clickable Word Tokens & Phrase Selection */
+.itok {
+  border-radius: 4px;
+  padding: 0 1px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.itok:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.itok-known {
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: var(--accent);
+  text-underline-offset: 3px;
+}
+.itok-mastered {
+  text-decoration: underline;
+  text-decoration-style: solid;
+  text-decoration-color: rgba(16, 185, 129, 0.5);
+  text-underline-offset: 3px;
+}
+
+/* Floating Translation Popover */
+.reader-popover {
+  position: fixed;
+  z-index: 120;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  padding: 15px 16px;
+  box-shadow: var(--shadow-lg);
+  animation: cardIn 0.15s ease;
+}
+.reader-pop-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.reader-pop-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 10px;
+}
+
+/* Book Library & Gutendex Cards */
+.book-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 220px;
+}
+.book-cover-img {
+  width: 64px;
+  height: 92px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  flex-shrink: 0;
+}
+.book-cover-placeholder {
+  width: 64px;
+  height: 92px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  font-weight: 800;
+  font-size: 13px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.book-cover-styled {
+  position: relative;
+  width: 64px;
+  height: 92px;
+  border-radius: 9px;
+  overflow: hidden;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: #fff;
+  box-shadow: inset 4px 0 0 rgba(0, 0, 0, 0.16), 0 3px 10px rgba(15, 23, 42, 0.12);
+}
+.book-cover-mono {
+  font-family: Georgia, serif;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  line-height: 1;
+}
+.book-cover-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.22);
+}
+.book-cover-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+/* Upload Dropzone */
+.dropzone-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 32px 20px;
+  border-radius: 14px;
+  border: 2px dashed var(--border-strong);
+  background: var(--bg-input);
+  cursor: pointer;
+  transition: var(--transition);
+}
+.dropzone-box:hover,
+.dropzone-box.dragover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* Full Book Reader Stage */
+.reader-stage {
+  max-width: 900px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.reader-toolbar {
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.reader-tip-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  border-radius: 11px;
+  background: var(--accent-soft);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+.reader-paper {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  padding: 34px 44px 40px;
+  box-shadow: var(--shadow-sm);
+  line-height: 1.82;
+  color: var(--text);
+  transition: background 0.2s ease, color 0.2s ease;
+}
+.reader-paper.reader-serif {
+  font-family: Georgia, 'Times New Roman', Cambria, serif;
+}
+.reader-paper.reader-sans {
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+}
+.reader-paper.paper-sepia {
+  background: #fbf6eb;
+  border-color: #e6dac3;
+  color: #2c2418;
+}
+.reader-paper.paper-night {
+  background: #10141f;
+  border-color: #232a3d;
+  color: #dfe5f2;
+}
+.reader-chapter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  margin-bottom: 20px;
+  border-bottom: 1px solid var(--border);
+  font-family: 'Inter', system-ui, sans-serif;
+  font-size: 15px;
+  font-weight: 700;
+  color: inherit;
+}
+.reader-prose p {
+  margin-bottom: 1.05em;
+  text-align: left;
+  user-select: text;
+}
+.reader-prose p:last-child {
+  margin-bottom: 0;
+}
+.reader-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 16px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+}
+
+/* Discovery Hub (Proverbs, Facts, Trivia) */
+.discover-card {
+  display: flex;
+  flex-direction: column;
+}
+.discover-quote-text {
+  font-family: Georgia, Cambria, serif;
+  font-size: 19px;
+  line-height: 1.5;
+  font-weight: 600;
+  color: var(--text);
+}
+.discover-fact-text {
+  font-size: 15.5px;
+  line-height: 1.6;
+  color: var(--text);
+}
+.discover-uk-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--emerald);
+  font-size: 13.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+/* Native Video Pronunciation Modal */
+.video-embed-frame {
+  position: relative;
+  width: 100%;
+  padding-top: 56.25%;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #000;
+  border: 1px solid var(--border);
+}
+.video-embed-frame iframe {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+.video-yg-stage {
+  min-height: 360px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+#yg-widget-mount {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+}
+
+@media (max-width: 720px) {
+  .reader-paper { padding: 20px 18px 24px; }
+  .reader-pager { flex-direction: column; align-items: stretch; }
+}
+
+
+/* ==========================================================================
+   STAGE 2: GRAMMAR ACADEMY (A1–C1)
+   ========================================================================== */
+
+.grammar-topic-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 220px;
+}
+.grammar-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+.formula-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  font-size: 13.5px;
+}
+.formula-row code {
+  font-family: 'Inter', system-ui, sans-serif;
+  font-weight: 600;
+  color: var(--text);
+}
+.formula-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  font-weight: 800;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+.formula-row.f-aff .formula-badge { background: var(--emerald-soft); color: var(--emerald-text); }
+.formula-row.f-neg .formula-badge { background: var(--rose-soft); color: var(--rose-text); }
+.formula-row.f-ques .formula-badge { background: var(--accent-soft); color: var(--accent); }
+
+.mistake-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+
+.grammar-cmp-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.grammar-cmp-table th {
+  text-align: left;
+  padding: 8px 10px;
+  background: var(--bg-subtle);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+.grammar-cmp-table td {
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}

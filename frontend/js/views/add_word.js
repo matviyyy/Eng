@@ -8,6 +8,7 @@
 import { api } from '../api.js';
 import { sfx, speakEnglish } from '../audio.js';
 import { esc } from '../utils.js';
+import { openVideoPronunciationModal } from '../video_modal.js';
 
 export async function renderAddWordView(container, app, params = {}) {
   const categories = (app.state.categories || []).map((c) => c.category);
@@ -43,9 +44,10 @@ export async function renderAddWordView(container, app, params = {}) {
     <form id="word-forge-form" class="card">
       <div class="card-title">
         <span>📋 Картка слова та 3 речення-приклади</span>
-        <div style="display:flex; gap:8px; align-items:center;">
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
           <button type="button" class="btn btn-secondary btn-sm" id="btn-auto-enrich">🪄 Автозаповнити</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-play-preview">🔊 Прослухати</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-video-preview">🎬 Відео</button>
         </div>
       </div>
 
@@ -310,6 +312,15 @@ export async function renderAddWordView(container, app, params = {}) {
   container.querySelector('#btn-play-preview')?.addEventListener('click', () => {
     const w = fWord.value.trim() || searchInp.value.trim();
     if (w) speakEnglish(w, { audioUrl: currentLookup?.audio_url || '' });
+  });
+
+  container.querySelector('#btn-video-preview')?.addEventListener('click', () => {
+    const w = fWord.value.trim() || searchInp.value.trim();
+    if (!w) {
+      app.toast('Спочатку введи англійське слово!', 'err');
+      return;
+    }
+    openVideoPronunciationModal(w, app);
   });
 
   container.querySelectorAll('[data-play-ex]').forEach((btn) => {

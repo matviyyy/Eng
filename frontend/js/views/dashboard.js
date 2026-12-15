@@ -10,6 +10,7 @@
 import { api } from '../api.js';
 import { sfx, speakEnglish } from '../audio.js';
 import { esc, highlightWord, masteryDotsHtml } from '../utils.js';
+import { openVideoPronunciationModal } from '../video_modal.js';
 
 function pluralDaysUk(n) {
   const num = Number(n || 0);
@@ -481,13 +482,17 @@ export async function renderDashboardView(container, app) {
             </div>
           `).join('')}
         </div>
-        <div style="display:flex; justify-content:space-between; gap:10px;">
-          <button class="btn btn-secondary" id="wotd-m-speak">🔊 Озвучити слово</button>
+        <div style="display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+          <div style="display:flex; gap:8px;">
+            <button class="btn btn-secondary" id="wotd-m-speak">🔊 Озвучити</button>
+            <button class="btn btn-secondary" id="wotd-m-video">🎬 Відео з носієм</button>
+          </div>
           <button class="btn btn-primary" id="wotd-m-play">▶ Тренувати це слово</button>
         </div>
       `, (m) => {
         m.querySelector('#wotd-m-close')?.addEventListener('click', () => app.closeModal());
         m.querySelector('#wotd-m-speak')?.addEventListener('click', () => speakEnglish(wotd.word, { audioUrl: wotd.audio_url }));
+        m.querySelector('#wotd-m-video')?.addEventListener('click', () => openVideoPronunciationModal(wotd.word, app));
         m.querySelector('#wotd-m-play')?.addEventListener('click', () => {
           app.closeModal();
           app.navigate('game', { autoStart: true, word_ids: [wotd.id], length: 'quick' });

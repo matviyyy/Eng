@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import mimetypes
 import os
@@ -19,6 +20,11 @@ from typing import Any
 
 from backend.database import Database
 from backend.dictionary_service import DictionaryService
+from backend.discovery_service import DiscoveryService
+from backend.grammar_data import GRAMMAR_TOPICS, GRAMMAR_TOPICS_BY_ID
+from backend.grammar_engine import generate_exercises, normalize_grammar_answer
+from backend.grammar_service import GrammarService
+from backend.reader_service import parse_plain_text, parse_uploaded_file
 from backend.srs import build_unified_session, compute_srs_update
 from backend.updater import UpdateManager
 
@@ -44,6 +50,8 @@ class AppContext:
         self.frontend_dir = self.app_root / "frontend"
         self.db = Database(db_path or (self.app_root / "data" / "lexiquest.db"))
         self.dictionary = DictionaryService(self.db)
+        self.discovery = DiscoveryService(self.db, self.dictionary)
+        self.grammar = GrammarService(self.db)
         self.updater = UpdateManager(self.app_root, self.db)
         self.port = port
         self.host = host
@@ -76,7 +84,7 @@ def make_handler(ctx: AppContext):
             length = int(self.headers.get("Content-Length", "0") or "0")
             if length <= 0:
                 return {}
-            raw = self.rfile.read(min(length, 10 * 1024 * 1024))
+            raw = self.rfile.read(min(length, 26 * 1024 * 1024))
             try:
                 return json.loads(raw.decode("utf-8"))
             except Exception:
@@ -193,6 +201,10 @@ def make_handler(ctx: AppContext):
                     "categories": ctx.db.get_categories(pid),
                     "update_config": ctx.updater.get_config(),
                     "active_game": ctx.db.get_active_game(pid),
+                    "video_config": {
+                        "vocaflare_configured": bool((app_cfg.get("vocaflare_api_key") or "").strip()),
+                    },
+                    "ai_config": ctx.grammar.get_ai_config(),
                     "network": {
                         "local_url": f"http://127.0.0.1:{ctx.port}",
                         "lan_url": f"http://{lan_ip}:{ctx.port}",
@@ -274,6 +286,139 @@ def make_handler(ctx: AppContext):
 
             if path == "/api/updates/config":
                 self._send_json(ctx.updater.get_config())
+                return
+
+            # ---- Reader, Gutendex, Discovery, Trivia & Video Clips ----
+
+            if path == "/api/books":
+                self._send_json({
+                    "books": ctx.db.list_books(pid),
+                    "known_words": ctx.db.get_known_words_map(pid),
+                })
+                return
+
+            if path.startswith("/api/books/"):
+                id_str = path.split("/")[-1]
+                if not id_str.isdigit():
+                    self._send_json({"error": "Invalid book id"}, 400)
+                    return
+                book = ctx.db.get_book(int(id_str), pid)
+                if not book:
+                    self._send_json({"error": "Book not found"}, 404)
+                    return
+                self._send_json({
+                    "book": book,
+                    "known_words": ctx.db.get_known_words_map(pid),
+                })
+                return
+
+            if path == "/api/gutendex/search":
+                q = query.get("q", [""])[0]
+                topic = query.get("topic", [""])[0]
+                page = int(query.get("page", ["1"])[0] or "1")
+                res = ctx.discovery.search_gutendex(query=q, topic=topic, page=page)
+                res["curated"] = ctx.discovery.get_curated_classics()
+                self._send_json(res)
+                return
+
+            if path == "/api/discover/proverbs":
+                cnt = int(query.get("count", ["6"])[0] or "6")
+                refresh = query.get("refresh", ["0"])[0] in ("1", "true")
+                res = ctx.discovery.get_proverbs(count=cnt, force_refresh=refresh)
+                res["known_words"] = ctx.db.get_known_words_map(pid)
+                self._send_json(res)
+                return
+
+            if path == "/api/discover/facts":
+                cnt = int(query.get("count", ["4"])[0] or "4")
+                res = ctx.discovery.get_fun_facts(count=cnt)
+                res["known_words"] = ctx.db.get_known_words_map(pid)
+                self._send_json(res)
+                return
+
+            if path == "/api/discover/trivia/categories":
+                self._send_json({"categories": ctx.discovery.get_trivia_categories()})
+                return
+
+            if path == "/api/discover/trivia/questions":
+                amt = int(query.get("amount", ["8"])[0] or "8")
+                cat_raw = query.get("category", [""])[0]
+                cat = int(cat_raw) if cat_raw.isdigit() else None
+                diff = query.get("difficulty", [""])[0]
+                res = ctx.discovery.get_trivia_questions(amount=amt, category=cat, difficulty=diff)
+                res["known_words"] = ctx.db.get_known_words_map(pid)
+                self._send_json(res)
+                return
+
+            if path == "/api/video-clips":
+                word = query.get("word", [""])[0]
+                self._send_json(ctx.discovery.get_video_clips(word))
+                return
+
+            if path == "/api/reader/known-words":
+                self._send_json({"known_words": ctx.db.get_known_words_map(pid)})
+                return
+
+            # ---- Grammar Academy GET ----
+
+            if path == "/api/grammar/topics":
+                pmap = ctx.db.get_grammar_progress_map(pid)
+                enriched = []
+                learned_cnt = 0
+                due_cnt = 0
+                tot_done = 0
+                tot_corr = 0
+                for t in GRAMMAR_TOPICS:
+                    pr = pmap.get(t["id"], {})
+                    m_pct = int(pr.get("mastery_pct") or 0)
+                    done = int(pr.get("exercises_done") or 0)
+                    corr = int(pr.get("exercises_correct") or 0)
+                    is_due = bool(pr.get("is_due"))
+                    if m_pct >= 60:
+                        learned_cnt += 1
+                    if is_due:
+                        due_cnt += 1
+                    tot_done += done
+                    tot_corr += corr
+                    enriched.append({
+                        **t,
+                        "progress": {
+                            "mastery_pct": m_pct,
+                            "exercises_done": done,
+                            "exercises_correct": corr,
+                            "accuracy_pct": int(pr.get("accuracy_pct") or 0),
+                            "streak": int(pr.get("streak") or 0),
+                            "is_due": is_due,
+                            "last_practiced_at": pr.get("last_practiced_at"),
+                            "next_review_at": pr.get("next_review_at"),
+                        },
+                    })
+                self._send_json({
+                    "topics": enriched,
+                    "summary": {
+                        "total_topics": len(GRAMMAR_TOPICS),
+                        "learned_topics": learned_cnt,
+                        "due_topics": due_cnt,
+                        "total_exercises": tot_done,
+                        "accuracy_pct": round((tot_corr / tot_done) * 100) if tot_done > 0 else 0,
+                    },
+                    "ai_config": ctx.grammar.get_ai_config(),
+                    "known_words": ctx.db.get_known_words_map(pid),
+                })
+                return
+
+            if path.startswith("/api/grammar/topics/"):
+                tid = path.split("/")[-1]
+                topic = GRAMMAR_TOPICS_BY_ID.get(tid)
+                if not topic:
+                    self._send_json({"error": "Topic not found"}, 404)
+                    return
+                pr = ctx.db.get_grammar_progress_map(pid).get(tid, {})
+                self._send_json({
+                    "topic": {**topic, "progress": pr},
+                    "ai_config": ctx.grammar.get_ai_config(),
+                    "known_words": ctx.db.get_known_words_map(pid),
+                })
                 return
 
             self._send_json({"error": "Endpoint not found"}, 404)
@@ -527,6 +672,171 @@ def make_handler(ctx: AppContext):
                 threading.Thread(target=_do_restart, daemon=True).start()
                 return
 
+            # ---- Reader, Gutendex, Discovery, Trivia POST ----
+
+            if path == "/api/books/upload":
+                filename = str(body.get("filename") or "document.txt")
+                title_ov = str(body.get("title") or "")
+                author_ov = str(body.get("author") or "")
+                is_shared = bool(body.get("is_shared", True))
+                b64 = body.get("content_base64")
+                plain = body.get("text")
+                try:
+                    if b64:
+                        raw_bytes = base64.b64decode(b64)
+                        parsed = parse_uploaded_file(filename, raw_bytes, title_override=title_ov, author_override=author_ov)
+                    elif plain is not None:
+                        parsed = parse_plain_text(str(plain), title=title_ov or filename, author=author_ov)
+                        if body.get("format"):
+                            parsed["format"] = str(body["format"])
+                    else:
+                        self._send_json({"error": "Не передано файл або текст для імпорту"}, 400)
+                        return
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400)
+                    return
+                payload = {
+                    "title": parsed["title"],
+                    "author": parsed["author"],
+                    "source_type": "upload" if b64 else "paste",
+                    "source_id": "",
+                    "format": parsed["format"],
+                    "cover_url": "",
+                    "language": "en",
+                    "chapters": parsed["chapters"],
+                    "total_words": parsed["total_words"],
+                    "is_shared": is_shared,
+                }
+                book, created = ctx.db.create_book(pid, payload)
+                self._send_json({"book": book, "created": created}, 201)
+                return
+
+            if path == "/api/books/gutendex":
+                gid = body.get("gutenberg_id")
+                if not gid or not str(gid).isdigit():
+                    self._send_json({"error": "Потрібен числовий gutenberg_id"}, 400)
+                    return
+                res = ctx.discovery.download_gutendex_book(
+                    profile_id=pid,
+                    gutenberg_id=int(gid),
+                    title=str(body.get("title") or ""),
+                    author=str(body.get("author") or ""),
+                    cover_url=str(body.get("cover_url") or ""),
+                    formats=body.get("formats") if isinstance(body.get("formats"), dict) else None,
+                )
+                self._send_json(res, 201 if res.get("created") else 200)
+                return
+
+            if path.startswith("/api/books/") and path.endswith("/progress"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[2].isdigit():
+                    prog = ctx.db.save_reading_progress(
+                        profile_id=pid,
+                        book_id=int(parts[2]),
+                        chapter_index=int(body.get("chapter_index", 0)),
+                        page_index=int(body.get("page_index", 0)),
+                        scroll_pct=float(body.get("scroll_pct", 0.0)),
+                        looked_up_delta=int(body.get("looked_up_delta", 0)),
+                        saved_delta=int(body.get("saved_delta", 0)),
+                    )
+                    self._send_json({"progress": prog})
+                    return
+                self._send_json({"error": "Invalid book id"}, 400)
+                return
+
+            if path == "/api/reader/lookup":
+                res = ctx.discovery.inline_lookup(
+                    text=str(body.get("text") or ""),
+                    profile_id=pid,
+                    context_sentence=str(body.get("context_sentence") or ""),
+                )
+                if body.get("book_id") and str(body["book_id"]).isdigit():
+                    ctx.db.save_reading_progress(
+                        profile_id=pid,
+                        book_id=int(body["book_id"]),
+                        chapter_index=int(body.get("chapter_index", 0)),
+                        page_index=int(body.get("page_index", 0)),
+                        scroll_pct=float(body.get("scroll_pct", 0.0)),
+                        looked_up_delta=1,
+                    )
+                self._send_json(res)
+                return
+
+            if path == "/api/reader/quick-save":
+                try:
+                    res = ctx.discovery.quick_save_from_context(
+                        profile_id=pid,
+                        text=str(body.get("text") or ""),
+                        translation=str(body.get("translation") or ""),
+                        context_sentence=str(body.get("context_sentence") or ""),
+                        category=str(body.get("category") or "Читалка"),
+                    )
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400)
+                    return
+                if body.get("book_id") and str(body["book_id"]).isdigit() and res.get("created"):
+                    ctx.db.save_reading_progress(
+                        profile_id=pid,
+                        book_id=int(body["book_id"]),
+                        chapter_index=int(body.get("chapter_index", 0)),
+                        page_index=int(body.get("page_index", 0)),
+                        scroll_pct=float(body.get("scroll_pct", 0.0)),
+                        saved_delta=1,
+                    )
+                self._send_json({
+                    **res,
+                    "known_words": ctx.db.get_known_words_map(pid),
+                }, 201 if res.get("created") else 200)
+                return
+
+            if path == "/api/discover/trivia/complete":
+                correct = max(0, int(body.get("correct", 0)))
+                total = max(1, int(body.get("total", 1)))
+                acc = correct / total
+                xp_gain = correct * 8 + (15 if acc >= 0.8 and total >= 3 else 0)
+                prof = ctx.db.award_discovery_xp(pid, xp_gain)
+                self._send_json({"xp_earned": xp_gain, "profile": prof})
+                return
+
+            # ---- Grammar Academy POST ----
+
+            if path == "/api/grammar/exercises":
+                tid = str(body.get("topic_id") or "mixed")
+                cnt = int(body.get("count", 8) or 8)
+                mode = str(body.get("mode") or "mixed")
+                cefr = str(body.get("cefr") or "")
+                use_ai = bool(body.get("use_ai", False))
+                if use_ai and tid in GRAMMAR_TOPICS_BY_ID:
+                    res = ctx.grammar.generate_ai_exercises(tid, pid, count=cnt)
+                else:
+                    res = {
+                        "exercises": generate_exercises(tid, count=cnt, mode=mode, cefr=cefr),
+                        "source": "procedural",
+                    }
+                self._send_json(res)
+                return
+
+            if path == "/api/grammar/check-answer":
+                user_ans = normalize_grammar_answer(str(body.get("user_answer") or ""))
+                accepted = [normalize_grammar_answer(str(a)) for a in (body.get("accepted_answers") or [])]
+                self._send_json({"is_correct": bool(user_ans and user_ans in accepted)})
+                return
+
+            if path == "/api/grammar/check-sentence":
+                res = ctx.grammar.check_sentence(
+                    sentence=str(body.get("sentence") or ""),
+                    topic_id=str(body.get("topic_id") or ""),
+                    include_ai=bool(body.get("include_ai", True)),
+                )
+                self._send_json(res, 400 if res.get("error") else 200)
+                return
+
+            if path == "/api/grammar/complete":
+                results = body.get("results") or []
+                res = ctx.db.record_grammar_session(pid, results)
+                self._send_json(res)
+                return
+
             self._send_json({"error": "Endpoint not found"}, 404)
 
         # ---------------- API PUT ----------------
@@ -571,7 +881,21 @@ def make_handler(ctx: AppContext):
             if path == "/api/settings/app":
                 if "lan_access_enabled" in body:
                     ctx.db.set_app_setting("lan_access_enabled", bool(body["lan_access_enabled"]))
-                self._send_json({"ok": True, "settings": ctx.db.get_app_settings()})
+                if "vocaflare_api_key" in body:
+                    ctx.db.set_app_setting("vocaflare_api_key", str(body["vocaflare_api_key"] or "").strip())
+                if "ai_provider" in body and body["ai_provider"] in ("gemini", "groq"):
+                    ctx.db.set_app_setting("ai_provider", str(body["ai_provider"]))
+                if "ai_api_key" in body:
+                    ctx.db.set_app_setting("ai_api_key", str(body["ai_api_key"] or "").strip())
+                app_cfg = ctx.db.get_app_settings()
+                self._send_json({
+                    "ok": True,
+                    "settings": app_cfg,
+                    "video_config": {
+                        "vocaflare_configured": bool((app_cfg.get("vocaflare_api_key") or "").strip()),
+                    },
+                    "ai_config": ctx.grammar.get_ai_config(),
+                })
                 return
 
             self._send_json({"error": "Endpoint not found"}, 404)
@@ -583,6 +907,15 @@ def make_handler(ctx: AppContext):
             if path == "/api/game/active":
                 ctx.db.clear_active_game(pid)
                 self._send_json({"ok": True})
+                return
+
+            if path.startswith("/api/books/"):
+                id_str = path.split("/")[-1]
+                if not id_str.isdigit():
+                    self._send_json({"error": "Invalid book id"}, 400)
+                    return
+                ok = ctx.db.delete_book(int(id_str))
+                self._send_json({"deleted": ok}, 200 if ok else 404)
                 return
 
             if path.startswith("/api/words/"):
