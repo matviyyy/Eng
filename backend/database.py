@@ -411,12 +411,96 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_activity_ledger_prof_date
                     ON activity_ledger(profile_id, study_date, activity_type);
+
+                CREATE TABLE IF NOT EXISTS ai_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    namespace TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_ai_cache_ns ON ai_cache(namespace);
+
+                CREATE TABLE IF NOT EXISTS phonetics_progress (
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    group_id TEXT NOT NULL,
+                    ear_done INTEGER NOT NULL DEFAULT 0,
+                    ear_correct INTEGER NOT NULL DEFAULT 0,
+                    speak_done INTEGER NOT NULL DEFAULT 0,
+                    speak_correct INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, group_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS user_known_lemmas (
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    lemma TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, lemma)
+                );
+
+                CREATE TABLE IF NOT EXISTS generated_stories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    genre TEXT NOT NULL DEFAULT 'adventure',
+                    cefr TEXT NOT NULL DEFAULT 'B1',
+                    length_mode TEXT NOT NULL DEFAULT 'medium',
+                    word_count INTEGER NOT NULL DEFAULT 0,
+                    target_words_json TEXT NOT NULL DEFAULT '[]',
+                    paragraphs_json TEXT NOT NULL DEFAULT '[]',
+                    summary_uk TEXT NOT NULL DEFAULT '',
+                    saved_book_id INTEGER,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_stories_prof ON generated_stories(profile_id, id DESC);
+
+                CREATE TABLE IF NOT EXISTS roleplay_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    scenario_id TEXT NOT NULL,
+                    scenario_title TEXT NOT NULL,
+                    ai_role TEXT NOT NULL DEFAULT '',
+                    user_role TEXT NOT NULL DEFAULT '',
+                    cefr TEXT NOT NULL DEFAULT 'B1',
+                    mission_words_json TEXT NOT NULL DEFAULT '[]',
+                    used_word_ids_json TEXT NOT NULL DEFAULT '[]',
+                    messages_json TEXT NOT NULL DEFAULT '[]',
+                    xp_earned INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_roleplay_prof ON roleplay_sessions(profile_id, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS placement_results (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    overall_cefr TEXT NOT NULL,
+                    vocab_cefr TEXT NOT NULL,
+                    grammar_cefr TEXT NOT NULL,
+                    listening_cefr TEXT NOT NULL,
+                    estimated_vocab_size INTEGER NOT NULL DEFAULT 1000,
+                    overall_pct INTEGER NOT NULL DEFAULT 0,
+                    vocab_pct INTEGER NOT NULL DEFAULT 0,
+                    grammar_pct INTEGER NOT NULL DEFAULT 0,
+                    listening_pct INTEGER NOT NULL DEFAULT 0,
+                    weakest_skill TEXT NOT NULL DEFAULT 'vocab',
+                    recommendation_uk TEXT NOT NULL DEFAULT '',
+                    correct_count INTEGER NOT NULL DEFAULT 0,
+                    total_count INTEGER NOT NULL DEFAULT 18,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_placement_prof ON placement_results(profile_id, id DESC);
                 """
             )
             self._migrate_schema_conn(conn)
 
     def _migrate_schema_conn(self, conn: sqlite3.Connection) -> None:
-        """Non-destructive schema migration for FSRS & daily new-word preferences."""
+        """Non-destructive schema migration for FSRS, voice & daily preferences."""
         def ensure_columns(table: str, cols: list[tuple[str, str]]) -> None:
             existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             for name, ddl in cols:
@@ -429,6 +513,9 @@ class Database:
                 ("target_retention", "REAL NOT NULL DEFAULT 0.90"),
                 ("daily_new_limit", "INTEGER NOT NULL DEFAULT 10"),
                 ("same_day_hours", "REAL NOT NULL DEFAULT 4.0"),
+                ("tts_engine", "TEXT NOT NULL DEFAULT 'auto'"),
+                ("preferred_voice", "TEXT NOT NULL DEFAULT ''"),
+                ("gemini_voice", "TEXT NOT NULL DEFAULT 'Aoede'"),
             ],
         )
         ensure_columns(
@@ -438,6 +525,16 @@ class Database:
                 ("fsrs_difficulty", "REAL NOT NULL DEFAULT 5.0"),
                 ("fsrs_state", "TEXT NOT NULL DEFAULT 'new'"),
                 ("learning_step", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        )
+        ensure_columns(
+            "word_examples",
+            [
+                ("source_type", "TEXT NOT NULL DEFAULT ''"),
+                ("source_video_id", "TEXT NOT NULL DEFAULT ''"),
+                ("source_start_sec", "REAL"),
+                ("source_end_sec", "REAL"),
+                ("source_title", "TEXT NOT NULL DEFAULT ''"),
             ],
         )
 
@@ -528,8 +625,23 @@ class Database:
             uk = (ex.get("uk") or ex.get("sentence_uk") or "").strip()
             if en:
                 conn.execute(
-                    "INSERT INTO word_examples (word_id, position, sentence_en, sentence_uk) VALUES (?, ?, ?, ?)",
-                    (word_id, idx, en, uk),
+                    """
+                    INSERT INTO word_examples (
+                        word_id, position, sentence_en, sentence_uk,
+                        source_type, source_video_id, source_start_sec, source_end_sec, source_title
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        word_id,
+                        idx,
+                        en,
+                        uk,
+                        str(ex.get("source_type") or "").strip(),
+                        str(ex.get("source_video_id") or "").strip(),
+                        float(ex["source_start_sec"]) if ex.get("source_start_sec") is not None else None,
+                        float(ex["source_end_sec"]) if ex.get("source_end_sec") is not None else None,
+                        str(ex.get("source_title") or "").strip()[:140],
+                    ),
                 )
         return word_id
 
@@ -551,6 +663,45 @@ class Database:
             conn.execute(
                 "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, sval),
+            )
+
+    # ---------------- AI Response Cache ----------------
+
+    def get_ai_cache(self, cache_key: str, max_age_days: int = 0) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json, created_at FROM ai_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            if not row:
+                return None
+            if max_age_days > 0 and row["created_at"]:
+                try:
+                    created_dt = datetime.strptime(row["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                    if (datetime.now(timezone.utc) - created_dt) > timedelta(days=max_age_days):
+                        return None
+                except ValueError:
+                    pass
+            try:
+                data = json.loads(row["payload_json"])
+                return data if isinstance(data, dict) else None
+            except Exception:
+                return None
+
+    def set_ai_cache(self, cache_key: str, namespace: str, payload: dict[str, Any]) -> None:
+        now = utc_now_iso()
+        raw = json.dumps(payload, ensure_ascii=False)
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO ai_cache (cache_key, namespace, payload_json, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    namespace = excluded.namespace,
+                    payload_json = excluded.payload_json,
+                    created_at = excluded.created_at
+                """,
+                (cache_key, namespace or "", raw, now),
             )
 
     # ---------------- Profiles ----------------
@@ -630,6 +781,7 @@ class Database:
             "name", "avatar", "accent_color", "daily_goal", "voice_accent",
             "speech_rate", "sound_enabled", "theme",
             "target_retention", "daily_new_limit", "same_day_hours",
+            "tts_engine", "preferred_voice", "gemini_voice",
         }
         fields = []
         values = []
@@ -648,6 +800,11 @@ class Database:
                     values.append(max(3, min(50, int(v))))
                 elif k == "same_day_hours":
                     values.append(round(max(1.0, min(12.0, float(v))), 1))
+                elif k == "tts_engine":
+                    val = str(v or "auto").strip().lower()
+                    values.append(val if val in ("auto", "gemini", "browser") else "auto")
+                elif k in ("preferred_voice", "gemini_voice"):
+                    values.append(str(v or "").strip()[:120])
                 else:
                     values.append(v)
         if "settings" in updates and isinstance(updates["settings"], dict):
@@ -690,9 +847,18 @@ class Database:
         ).fetchall()
         ex_map: dict[int, list[dict[str, Any]]] = {}
         for er in ex_rows:
-            ex_map.setdefault(int(er["word_id"]), []).append(
-                {"id": er["id"], "position": er["position"], "en": er["sentence_en"], "uk": er["sentence_uk"]}
-            )
+            ex_obj: dict[str, Any] = {
+                "id": er["id"],
+                "position": er["position"],
+                "en": er["sentence_en"],
+                "uk": er["sentence_uk"],
+                "source_type": er["source_type"] or "",
+                "source_video_id": er["source_video_id"] or "",
+                "source_start_sec": er["source_start_sec"],
+                "source_end_sec": er["source_end_sec"],
+                "source_title": er["source_title"] or "",
+            }
+            ex_map.setdefault(int(er["word_id"]), []).append(ex_obj)
 
         now_dt = datetime.now(timezone.utc)
         now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -934,14 +1100,41 @@ class Database:
             conn.execute(f"UPDATE words SET {', '.join(fields)} WHERE id = ?", vals)
 
             if "examples" in data and isinstance(data["examples"], list):
+                old_meta_by_pos: dict[int, dict[str, Any]] = {}
+                for old_r in conn.execute(
+                    "SELECT position, source_type, source_video_id, source_start_sec, source_end_sec, source_title FROM word_examples WHERE word_id = ?",
+                    (word_id,),
+                ).fetchall():
+                    old_meta_by_pos[int(old_r["position"])] = dict(old_r)
                 conn.execute("DELETE FROM word_examples WHERE word_id = ?", (word_id,))
                 for idx, ex in enumerate(data["examples"][:3]):
                     en = (ex.get("en") or ex.get("sentence_en") or "").strip()
                     uk = (ex.get("uk") or ex.get("sentence_uk") or "").strip()
                     if en:
+                        prev = old_meta_by_pos.get(idx, {})
+                        s_type = str(ex.get("source_type") if "source_type" in ex else (prev.get("source_type") or "")).strip()
+                        s_vid = str(ex.get("source_video_id") if "source_video_id" in ex else (prev.get("source_video_id") or "")).strip()
+                        s_start = ex.get("source_start_sec") if "source_start_sec" in ex else prev.get("source_start_sec")
+                        s_end = ex.get("source_end_sec") if "source_end_sec" in ex else prev.get("source_end_sec")
+                        s_title = str(ex.get("source_title") if "source_title" in ex else (prev.get("source_title") or "")).strip()[:140]
                         conn.execute(
-                            "INSERT INTO word_examples (word_id, position, sentence_en, sentence_uk) VALUES (?, ?, ?, ?)",
-                            (word_id, idx, en, uk),
+                            """
+                            INSERT INTO word_examples (
+                                word_id, position, sentence_en, sentence_uk,
+                                source_type, source_video_id, source_start_sec, source_end_sec, source_title
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                word_id,
+                                idx,
+                                en,
+                                uk,
+                                s_type,
+                                s_vid,
+                                float(s_start) if s_start is not None else None,
+                                float(s_end) if s_end is not None else None,
+                                s_title,
+                            ),
                         )
 
             if "is_favorite" in data:
@@ -2183,10 +2376,14 @@ class Database:
 
             # Upgrade temporary fallback examples & fill missing Ukrainian translation of context sentence
             cur_ex_rows = conn.execute(
-                "SELECT id, position, sentence_en, sentence_uk FROM word_examples WHERE word_id = ? ORDER BY position ASC",
+                """
+                SELECT id, position, sentence_en, sentence_uk,
+                       source_type, source_video_id, source_start_sec, source_end_sec, source_title
+                FROM word_examples WHERE word_id = ? ORDER BY position ASC
+                """,
                 (word_id,),
             ).fetchall()
-            kept: list[dict[str, str]] = []
+            kept: list[dict[str, Any]] = []
             for r in cur_ex_rows:
                 en = (r["sentence_en"] or "").strip()
                 uk = (r["sentence_uk"] or "").strip()
@@ -2196,7 +2393,15 @@ class Database:
                 if ctx_low and en_l == ctx_low and not uk and context_uk:
                     uk = context_uk.strip()
                 if en:
-                    kept.append({"en": en, "uk": uk})
+                    kept.append({
+                        "en": en,
+                        "uk": uk,
+                        "source_type": r["source_type"] or "",
+                        "source_video_id": r["source_video_id"] or "",
+                        "source_start_sec": r["source_start_sec"],
+                        "source_end_sec": r["source_end_sec"],
+                        "source_title": r["source_title"] or "",
+                    })
 
             seen_en = {e["en"].lower() for e in kept}
             for ex in (enriched.get("examples") or []):
@@ -2212,8 +2417,23 @@ class Database:
                 conn.execute("DELETE FROM word_examples WHERE word_id = ?", (word_id,))
                 for idx, ex in enumerate(kept[:3]):
                     conn.execute(
-                        "INSERT INTO word_examples (word_id, position, sentence_en, sentence_uk) VALUES (?, ?, ?, ?)",
-                        (word_id, idx, ex["en"], ex["uk"]),
+                        """
+                        INSERT INTO word_examples (
+                            word_id, position, sentence_en, sentence_uk,
+                            source_type, source_video_id, source_start_sec, source_end_sec, source_title
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            word_id,
+                            idx,
+                            ex["en"],
+                            ex["uk"],
+                            str(ex.get("source_type") or ""),
+                            str(ex.get("source_video_id") or ""),
+                            ex.get("source_start_sec"),
+                            ex.get("source_end_sec"),
+                            str(ex.get("source_title") or ""),
+                        ),
                     )
             return True
 
@@ -2592,3 +2812,374 @@ class Database:
             "recent_redeems": recent_redeems,
             "recent_events": recent_events,
         }
+
+    # ---------------- Phonetics / Minimal Pairs Progress ----------------
+
+    def get_phonetics_progress_map(self, profile_id: int) -> dict[str, dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM phonetics_progress WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            ear_d = int(r["ear_done"] or 0)
+            ear_c = int(r["ear_correct"] or 0)
+            spk_d = int(r["speak_done"] or 0)
+            spk_c = int(r["speak_correct"] or 0)
+            tot_d = ear_d + spk_d
+            tot_c = ear_c + spk_c
+            out[str(r["group_id"])] = {
+                "ear_done": ear_d,
+                "ear_correct": ear_c,
+                "ear_accuracy_pct": round((ear_c / ear_d) * 100) if ear_d > 0 else 0,
+                "speak_done": spk_d,
+                "speak_correct": spk_c,
+                "speak_accuracy_pct": round((spk_c / spk_d) * 100) if spk_d > 0 else 0,
+                "total_done": tot_d,
+                "total_correct": tot_c,
+                "accuracy_pct": round((tot_c / tot_d) * 100) if tot_d > 0 else 0,
+                "updated_at": r["updated_at"],
+            }
+        return out
+
+    def record_phonetics_session(
+        self,
+        profile_id: int,
+        group_id: str,
+        mode: str,
+        correct: int,
+        total: int,
+    ) -> dict[str, Any]:
+        gid = (group_id or "").strip()
+        m = "speak" if str(mode or "").strip().lower() == "speak" else "ear"
+        tot = max(1, int(total or 1))
+        corr = max(0, min(tot, int(correct or 0)))
+        now = utc_now_iso()
+        today_str = local_today_str()
+        acc = corr / tot
+        xp_earned = corr * (10 if m == "speak" else 8) + (20 if acc >= 0.8 and tot >= 6 else 0)
+
+        with self.connect() as conn:
+            if m == "speak":
+                conn.execute(
+                    """
+                    INSERT INTO phonetics_progress (profile_id, group_id, speak_done, speak_correct, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(profile_id, group_id) DO UPDATE SET
+                        speak_done = speak_done + excluded.speak_done,
+                        speak_correct = speak_correct + excluded.speak_correct,
+                        updated_at = excluded.updated_at
+                    """,
+                    (profile_id, gid, tot, corr, now),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO phonetics_progress (profile_id, group_id, ear_done, ear_correct, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(profile_id, group_id) DO UPDATE SET
+                        ear_done = ear_done + excluded.ear_done,
+                        ear_correct = ear_correct + excluded.ear_correct,
+                        updated_at = excluded.updated_at
+                    """,
+                    (profile_id, gid, tot, corr, now),
+                )
+
+            # Award XP & touch daily streak cleanly
+            conn.execute(
+                "UPDATE profiles SET xp = xp + ?, last_study_date = ? WHERE id = ?",
+                (xp_earned, today_str, profile_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO daily_activity (profile_id, study_date, xp_earned)
+                VALUES (?, ?, ?)
+                ON CONFLICT(profile_id, study_date) DO UPDATE SET
+                    xp_earned = xp_earned + excluded.xp_earned
+                """,
+                (profile_id, today_str, xp_earned),
+            )
+            prof_row = conn.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+            profile = self._hydrate_profile(prof_row, conn) if prof_row else None
+
+        return {
+            "group_id": gid,
+            "mode": m,
+            "correct": corr,
+            "total": tot,
+            "accuracy_pct": round(acc * 100),
+            "xp_earned": xp_earned,
+            "profile": profile,
+            "progress": self.get_phonetics_progress_map(profile_id),
+        }
+
+    # ---------------- User Known Lemmas (for i+1 Coverage Radar) ----------------
+
+    def get_user_known_lemmas(self, profile_id: int) -> set[str]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT lemma FROM user_known_lemmas WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchall()
+        return {str(r["lemma"]).strip().lower() for r in rows if r["lemma"]}
+
+    def mark_lemmas_known(self, profile_id: int, lemmas: list[str]) -> int:
+        now = utc_now_iso()
+        clean = [str(x or "").strip().lower() for x in (lemmas or []) if str(x or "").strip()]
+        if not clean:
+            return 0
+        added = 0
+        with self.connect() as conn:
+            for lem in clean[:100]:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO user_known_lemmas (profile_id, lemma, created_at) VALUES (?, ?, ?)",
+                    (profile_id, lem[:60], now),
+                )
+                if cur.rowcount:
+                    added += 1
+        return added
+
+    # ---------------- Generated Stories (Stage 4) ----------------
+
+    def save_generated_story(self, profile_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO generated_stories (
+                    profile_id, title, genre, cefr, length_mode, word_count,
+                    target_words_json, paragraphs_json, summary_uk, saved_book_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    profile_id,
+                    str(payload.get("title") or "Персональна історія").strip()[:160],
+                    str(payload.get("genre") or "daily").strip(),
+                    str(payload.get("cefr") or "B1").strip(),
+                    str(payload.get("length_mode") or "medium").strip(),
+                    int(payload.get("word_count") or 0),
+                    json.dumps(payload.get("target_words") or [], ensure_ascii=False),
+                    json.dumps(payload.get("paragraphs") or [], ensure_ascii=False),
+                    str(payload.get("summary_uk") or "").strip(),
+                    payload.get("saved_book_id"),
+                    now,
+                ),
+            )
+            sid = int(cur.lastrowid)
+        return self.get_generated_story(sid, profile_id)  # type: ignore[return-value]
+
+    def _hydrate_story(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["target_words"] = json.loads(d.pop("target_words_json", "[]") or "[]")
+        d["paragraphs"] = json.loads(d.pop("paragraphs_json", "[]") or "[]")
+        return d
+
+    def list_generated_stories(self, profile_id: int, limit: int = 20) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM generated_stories WHERE profile_id = ? ORDER BY id DESC LIMIT ?",
+                (profile_id, max(1, min(50, int(limit)))),
+            ).fetchall()
+        return [self._hydrate_story(r) for r in rows]
+
+    def get_generated_story(self, story_id: int, profile_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM generated_stories WHERE id = ? AND profile_id = ?",
+                (story_id, profile_id),
+            ).fetchone()
+        return self._hydrate_story(row) if row else None
+
+    def mark_story_saved_as_book(self, story_id: int, profile_id: int, book_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE generated_stories SET saved_book_id = ? WHERE id = ? AND profile_id = ?",
+                (book_id, story_id, profile_id),
+            )
+
+    def delete_generated_story(self, story_id: int, profile_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM generated_stories WHERE id = ? AND profile_id = ?",
+                (story_id, profile_id),
+            )
+            return cur.rowcount > 0
+
+    # ---------------- AI Roleplay Sessions (XP ONLY — NEVER touches FSRS!) ----------------
+
+    def _hydrate_roleplay(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["mission_words"] = json.loads(d.pop("mission_words_json", "[]") or "[]")
+        d["used_word_ids"] = json.loads(d.pop("used_word_ids_json", "[]") or "[]")
+        d["messages"] = json.loads(d.pop("messages_json", "[]") or "[]")
+        return d
+
+    def create_roleplay_session(self, profile_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO roleplay_sessions (
+                    profile_id, scenario_id, scenario_title, ai_role, user_role, cefr,
+                    mission_words_json, used_word_ids_json, messages_json, xp_earned, status,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, 0, 'active', ?, ?)
+                """,
+                (
+                    profile_id,
+                    str(payload.get("scenario_id") or "custom").strip(),
+                    str(payload.get("scenario_title") or "Живий діалог").strip()[:140],
+                    str(payload.get("ai_role") or "").strip()[:240],
+                    str(payload.get("user_role") or "").strip()[:240],
+                    str(payload.get("cefr") or "B1").strip(),
+                    json.dumps(payload.get("mission_words") or [], ensure_ascii=False),
+                    json.dumps(payload.get("messages") or [], ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            rid = int(cur.lastrowid)
+        return self.get_roleplay_session(rid, profile_id)  # type: ignore[return-value]
+
+    def get_roleplay_session(self, session_id: int, profile_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM roleplay_sessions WHERE id = ? AND profile_id = ?",
+                (session_id, profile_id),
+            ).fetchone()
+        return self._hydrate_roleplay(row) if row else None
+
+    def list_roleplay_sessions(self, profile_id: int, limit: int = 15) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM roleplay_sessions WHERE profile_id = ? ORDER BY updated_at DESC LIMIT ?",
+                (profile_id, max(1, min(40, int(limit)))),
+            ).fetchall()
+        return [self._hydrate_roleplay(r) for r in rows]
+
+    def update_roleplay_session(
+        self,
+        session_id: int,
+        profile_id: int,
+        *,
+        messages: list[dict[str, Any]],
+        used_word_ids: list[int],
+        xp_delta: int = 0,
+        status: str | None = None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Updates Roleplay session & awards ONLY XP (explicitly NEVER modifies FSRS/user_word_progress!)."""
+        now = utc_now_iso()
+        today_str = local_today_str()
+        xp_add = max(0, int(xp_delta or 0))
+        with self.connect() as conn:
+            if status:
+                conn.execute(
+                    """
+                    UPDATE roleplay_sessions
+                    SET messages_json = ?, used_word_ids_json = ?, xp_earned = xp_earned + ?,
+                        status = ?, updated_at = ?
+                    WHERE id = ? AND profile_id = ?
+                    """,
+                    (
+                        json.dumps(messages, ensure_ascii=False),
+                        json.dumps(used_word_ids, ensure_ascii=False),
+                        xp_add,
+                        status,
+                        now,
+                        session_id,
+                        profile_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE roleplay_sessions
+                    SET messages_json = ?, used_word_ids_json = ?, xp_earned = xp_earned + ?, updated_at = ?
+                    WHERE id = ? AND profile_id = ?
+                    """,
+                    (
+                        json.dumps(messages, ensure_ascii=False),
+                        json.dumps(used_word_ids, ensure_ascii=False),
+                        xp_add,
+                        now,
+                        session_id,
+                        profile_id,
+                    ),
+                )
+            if xp_add > 0:
+                conn.execute(
+                    "UPDATE profiles SET xp = xp + ?, last_study_date = ? WHERE id = ?",
+                    (xp_add, today_str, profile_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO daily_activity (profile_id, study_date, xp_earned)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(profile_id, study_date) DO UPDATE SET
+                        xp_earned = xp_earned + excluded.xp_earned
+                    """,
+                    (profile_id, today_str, xp_add),
+                )
+            prof_row = conn.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+            profile = self._hydrate_profile(prof_row, conn) if prof_row else None
+        return self.get_roleplay_session(session_id, profile_id), profile
+
+    def delete_roleplay_session(self, session_id: int, profile_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM roleplay_sessions WHERE id = ? AND profile_id = ?",
+                (session_id, profile_id),
+            )
+            return cur.rowcount > 0
+
+    # ---------------- CEFR Placement Test History (Stage 5) ----------------
+
+    def save_placement_result(self, profile_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO placement_results (
+                    profile_id, overall_cefr, vocab_cefr, grammar_cefr, listening_cefr,
+                    estimated_vocab_size, overall_pct, vocab_pct, grammar_pct, listening_pct,
+                    weakest_skill, recommendation_uk, correct_count, total_count, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    profile_id,
+                    str(payload.get("overall_cefr") or "B1"),
+                    str(payload.get("vocab_cefr") or "B1"),
+                    str(payload.get("grammar_cefr") or "B1"),
+                    str(payload.get("listening_cefr") or "B1"),
+                    int(payload.get("estimated_vocab_size") or 1000),
+                    int(payload.get("overall_pct") or 0),
+                    int(payload.get("vocab_pct") or 0),
+                    int(payload.get("grammar_pct") or 0),
+                    int(payload.get("listening_pct") or 0),
+                    str(payload.get("weakest_skill") or "vocab"),
+                    str(payload.get("recommendation_uk") or ""),
+                    int(payload.get("correct_count") or 0),
+                    int(payload.get("total_count") or 18),
+                    now,
+                ),
+            )
+            rid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM placement_results WHERE id = ?", (rid,)).fetchone()
+            return dict(row) if row else {**payload, "id": rid, "created_at": now}
+
+    def get_latest_placement_result(self, profile_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM placement_results WHERE profile_id = ? ORDER BY id DESC LIMIT 1",
+                (profile_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_placement_results(self, profile_id: int, limit: int = 10) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM placement_results WHERE profile_id = ? ORDER BY id DESC LIMIT ?",
+                (profile_id, max(1, min(30, int(limit)))),
+            ).fetchall()
+        return [dict(r) for r in rows]

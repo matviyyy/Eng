@@ -704,4 +704,7 @@ GRAMMAR_TOPICS: list[dict[str, Any]] = [
     },
 ]
 
+from backend.grammar_advanced_pack import EXTRA_GRAMMAR_TOPICS
+
+GRAMMAR_TOPICS.extend(EXTRA_GRAMMAR_TOPICS)
 GRAMMAR_TOPICS_BY_ID: dict[str, dict[str, Any]] = {t["id"]: t for t in GRAMMAR_TOPICS}

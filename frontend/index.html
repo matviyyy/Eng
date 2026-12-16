@@ -2,7 +2,14 @@
 <html lang="uk" data-theme="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#5b4ee6" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="LexiQuest" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+  <link rel="apple-touch-icon" href="/icons/icon.svg" />
   <title>LexiQuest — Вивчення англійської</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -56,6 +63,27 @@
           </span>
           <span class="nav-label">Граматика</span>
           <span class="nav-badge" id="nav-grammar-badge" hidden>0</span>
+        </button>
+
+        <button class="nav-item" data-route="pronunciation">
+          <span class="nav-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+          </span>
+          <span class="nav-label">Вимова</span>
+        </button>
+
+        <button class="nav-item" data-route="roleplay">
+          <span class="nav-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          </span>
+          <span class="nav-label">AI Діалоги</span>
+        </button>
+
+        <button class="nav-item" data-route="depth">
+          <span class="nav-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+          </span>
+          <span class="nav-label">Глибина і CEFR</span>
         </button>
 
         <button class="nav-item" data-route="reader">
@@ -170,6 +198,56 @@
           <p>Завантаження LexiQuest...</p>
         </div>
       </main>
+    </div>
+  </div>
+
+  <!-- Mobile Bottom Navigation Bar (shown on <= 820px screens / PWA) -->
+  <nav class="mobile-bottom-nav" id="mobile-bottom-nav" aria-label="Мобільна навігація">
+    <button class="mbn-item active" data-route="dashboard">
+      <span class="mbn-icon">🏠</span>
+      <span class="mbn-label">Головна</span>
+    </button>
+    <button class="mbn-item" data-route="game">
+      <span class="mbn-icon">🎮</span>
+      <span class="mbn-label">Арена</span>
+      <span class="mbn-badge" id="mbn-due-badge" hidden>0</span>
+    </button>
+    <button class="mbn-item" data-route="grammar">
+      <span class="mbn-icon">🎓</span>
+      <span class="mbn-label">Граматика</span>
+    </button>
+    <button class="mbn-item" data-route="reader">
+      <span class="mbn-icon">📖</span>
+      <span class="mbn-label">Читалка</span>
+    </button>
+    <button class="mbn-item" id="mbn-more-btn" type="button">
+      <span class="mbn-icon">☰</span>
+      <span class="mbn-label">Ще</span>
+    </button>
+  </nav>
+
+  <!-- Mobile "More" Drawer Sheet -->
+  <div class="mobile-more-backdrop" id="mobile-more-sheet" hidden>
+    <div class="mobile-more-panel">
+      <div class="mobile-more-header">
+        <strong>Розділи LexiQuest</strong>
+        <button class="icon-btn" id="mbn-more-close" style="width:34px;">✕</button>
+      </div>
+      <div class="mobile-more-grid">
+        <button class="mobile-more-tile" data-route="depth"><span>🧠</span><span>Глибина і CEFR</span></button>
+        <button class="mobile-more-tile" data-route="roleplay"><span>💬</span><span>AI Діалоги</span></button>
+        <button class="mobile-more-tile" data-route="pronunciation"><span>🎙️</span><span>Вимова</span></button>
+        <button class="mobile-more-tile" data-route="cinema"><span>🎬</span><span>YouTube-Кіно</span></button>
+        <button class="mobile-more-tile" data-route="discover"><span>🧭</span><span>Відкриття</span></button>
+        <button class="mobile-more-tile" data-route="add"><span>➕</span><span>Додати слово</span></button>
+        <button class="mobile-more-tile" data-route="vocabulary"><span>📚</span><span>Словник</span></button>
+        <button class="mobile-more-tile" data-route="stats"><span>📊</span><span>Статистика</span></button>
+        <button class="mobile-more-tile" data-route="settings"><span>⚙️</span><span>Налаштування</span></button>
+      </div>
+      <div class="mobile-more-footer">
+        <button class="btn btn-secondary btn-sm" id="mbn-switch-profile" style="flex:1;">💑 Змінити профіль</button>
+        <button class="btn btn-ghost btn-sm" id="mbn-toggle-theme">☀️ Тема</button>
+      </div>
     </div>
   </div>
 

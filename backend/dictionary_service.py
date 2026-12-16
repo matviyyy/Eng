@@ -845,11 +845,17 @@ class DictionaryService:
         Uses cached full lookup if available; otherwise uses instant local fallback sentences
         and signals `needs_bg_enrich=True` so background worker upgrades them to real Tatoeba sentences.
         """
-        examples = [
-            {"en": str(e.get("en") or "").strip(), "uk": str(e.get("uk") or "").strip()}
-            for e in (existing_examples or [])
-            if isinstance(e, dict) and str(e.get("en") or "").strip()
-        ]
+        examples: list[dict[str, Any]] = []
+        for e in (existing_examples or []):
+            if isinstance(e, dict) and str(e.get("en") or "").strip():
+                item: dict[str, Any] = {
+                    "en": str(e.get("en") or "").strip(),
+                    "uk": str(e.get("uk") or "").strip(),
+                }
+                for mk in ("source_type", "source_video_id", "source_start_sec", "source_end_sec", "source_title"):
+                    if mk in e and e[mk] is not None and e[mk] != "":
+                        item[mk] = e[mk]
+                examples.append(item)
         if len(examples) >= 3:
             needs_uk = any(not e["uk"] for e in examples[:3])
             return examples[:3], set(), needs_uk

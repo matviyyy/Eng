@@ -221,7 +221,7 @@ class LexiQuestTestSuite(unittest.TestCase):
         shutil.copytree(install_dir, rel_source_dir, ignore=shutil.ignore_patterns("data"))
         release_share = self.tmp_path / "shared_updates_folder"
         builder = UpdateManager(rel_source_dir, Database(self.tmp_path / "builder.db"))
-        bundle = builder.build_release_bundle(output_dir=release_share, new_version="1.9.9", changelog_note="Тестове оновлення")
+        bundle = builder.build_release_bundle(output_dir=release_share, new_version="9.9.9", changelog_note="Тестове оновлення")
         self.assertTrue(bundle["ok"])
         self.assertTrue(Path(bundle["zip_path"]).exists())
 
@@ -230,11 +230,11 @@ class LexiQuestTestSuite(unittest.TestCase):
         updater.save_config({"source_type": "folder", "source_value": str(release_share), "auto_update_enabled": True})
         chk = updater.check_for_updates()
         self.assertTrue(chk["update_available"], f"Update check failed: {chk}")
-        self.assertEqual(chk["latest_version"], "1.9.9")
+        self.assertEqual(chk["latest_version"], "9.9.9")
 
         applied = updater.apply_update(download_url=chk["download_url"], source_type="folder", expected_sha256=chk["sha256"])
         self.assertTrue(applied["ok"], f"Apply failed: {applied}")
-        self.assertEqual(applied["new_version"], "1.9.9")
+        self.assertEqual(applied["new_version"], "9.9.9")
         self.assertTrue(Path(applied["backup_path"]).exists())
 
         # Verify ALL data & progress survived 100% intact after update!
@@ -736,6 +736,538 @@ class LexiQuestTestSuite(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_11_stage1_tts_ai_cache_qr_and_pwa(self):
+        from backend.ai_service import AIService, _extract_json_object
+        from backend.qr_svg import generate_qr_svg
+        from backend.tts_service import TTSService, pcm_to_wav_bytes
+
+        # 1. Pure-stdlib PCM -> WAV conversion
+        wav = pcm_to_wav_bytes(b"\x00\x01" * 400, sample_rate=24000)
+        self.assertTrue(wav.startswith(b"RIFF"))
+        self.assertIn(b"WAVE", wav[:16])
+        self.assertGreater(len(wav), 800)
+
+        # 2. QR SVG generation for LAN URLs
+        svg = generate_qr_svg("http://192.168.1.42:8795")
+        self.assertIn("<svg", svg)
+        self.assertIn("</svg>", svg)
+        with self.assertRaises(ValueError):
+            generate_qr_svg("http://example.com/" + "a" * 150)
+
+        # 3. Robust LLM JSON extraction & SQLite AI cache
+        self.assertEqual(_extract_json_object('```json\n{"ok": true}\n```'), {"ok": True})
+        self.assertEqual(_extract_json_object('Sure! Here is JSON: {"x": 42} hope it helps'), {"x": 42})
+        self.db.set_ai_cache("unit:test1", "unit", {"hello": "world"})
+        self.assertEqual(self.db.get_ai_cache("unit:test1"), {"hello": "world"})
+
+        # 4. TTSService proxy host allowlist & disk cache stats/clear
+        tts = TTSService(self.db, self.tmp_path / "tts_cache_unit")
+        with self.assertRaises(ValueError):
+            tts.fetch_cached_dictionary_audio("https://evil.example.com/a.mp3")
+        self.assertEqual(tts.resolve_gemini_voice("Puck"), "Puck")
+        self.assertEqual(tts.resolve_gemini_voice("unknown", "en-GB"), "Zephyr")
+        (self.tmp_path / "tts_cache_unit" / "dummy.wav").write_bytes(wav)
+        self.assertEqual(tts.get_cache_stats()["files"], 1)
+        self.assertEqual(tts.clear_cache(), 1)
+        self.assertEqual(tts.get_cache_stats()["files"], 0)
+
+        # 5. Live HTTP integration: bootstrap, profile voice fields, AI test, QR & PWA static files
+        sandbox_root = self.tmp_path / "stage1_server_root"
+        sandbox_root.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(APP_ROOT / "frontend", sandbox_root / "frontend")
+        shutil.copy2(APP_ROOT / "version.json", sandbox_root / "version.json")
+
+        server, ctx = create_server(sandbox_root, port=0)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{ctx.port}"
+
+        def call_json(method: str, path: str, body: dict | None = None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"X-Profile-Id": "1"}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        try:
+            st, boot = call_json("GET", "/api/bootstrap")
+            self.assertEqual(st, 200)
+            self.assertIn("tts_config", boot)
+            self.assertIn("ai_config", boot)
+            self.assertIn("<svg", boot["network"]["lan_qr_svg"])
+
+            st, upd_p = call_json("PUT", "/api/profiles/1", {
+                "tts_engine": "auto",
+                "preferred_voice": "Microsoft Ava Online (Natural) - English (United States)",
+                "gemini_voice": "Kore",
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(upd_p["profile"]["gemini_voice"], "Kore")
+            self.assertIn("Ava", upd_p["profile"]["preferred_voice"])
+
+            st, app_set = call_json("PUT", "/api/settings/app", {"preferred_browser": "edge"})
+            self.assertEqual(st, 200)
+            self.assertEqual(app_set["preferred_browser"], "edge")
+
+            st, tts_st = call_json("GET", "/api/tts/status")
+            self.assertEqual(st, 200)
+            self.assertGreaterEqual(len(tts_st["voices"]), 6)
+
+            st, ai_t = call_json("POST", "/api/ai/test", {})
+            self.assertEqual(st, 200)
+            self.assertFalse(ai_t["ok"])  # No key configured in fresh sandbox
+
+            # QR endpoint + PWA static assets
+            with urllib.request.urlopen(f"{base}/api/qr?text=http://192.168.1.50:8795", timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                self.assertIn("image/svg+xml", r.headers.get("Content-Type", ""))
+                self.assertIn("<svg", r.read().decode("utf-8"))
+
+            for asset in ("/manifest.webmanifest", "/sw.js", "/icons/icon.svg"):
+                with urllib.request.urlopen(f"{base}{asset}", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertGreater(len(r.read()), 50)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_12_stage2_voice_round_and_minimal_pairs(self):
+        from backend.phonetics_data import MINIMAL_PAIR_GROUPS
+
+        # 1. Verify voice_speak round generation & FSRS hard_mode handling
+        words = self.db.list_words(1)
+        session = build_unified_session(
+            all_words=words,
+            session_type="learn_new",
+            word_count=4,
+            enabled_modes=["voice_speak"],
+        )
+        voice_rounds = [r for r in session["rounds"] if r["mode"] == "voice_speak"]
+        self.assertGreaterEqual(len(voice_rounds), 4)
+        for vr in voice_rounds:
+            self.assertTrue(vr.get("expected"))
+            self.assertTrue(vr.get("accepted_answers"))
+            self.assertEqual(vr["mode_meta"]["icon"], "🎙️")
+
+        srs_upd = compute_srs_update({"mastery_level": 2, "fsrs_state": "review", "fsrs_stability": 2.0, "interval_days": 2.0, "repetitions": 2}, True, response_ms=2500, game_mode="voice_speak")
+        self.assertGreater(srs_upd["fsrs_stability"], 2.0)
+
+        # 2. Verify Minimal Pairs dataset integrity (8 groups, >= 55 pairs, IPA & Ukrainian translations)
+        self.assertEqual(len(MINIMAL_PAIR_GROUPS), 8)
+        total_pairs = sum(len(g["pairs"]) for g in MINIMAL_PAIR_GROUPS)
+        self.assertGreaterEqual(total_pairs, 55)
+        for g in MINIMAL_PAIR_GROUPS:
+            self.assertTrue(g["tip_uk"] and g["trap_uk"])
+            for pair in g["pairs"]:
+                self.assertTrue(pair["a"] and pair["b"] and pair["a_ipa"] and pair["b_ipa"])
+                self.assertNotEqual(pair["a"].lower(), pair["b"].lower())
+
+        # 3. HTTP integration for /api/phonetics/groups & /api/phonetics/complete
+        sandbox_root = self.tmp_path / "stage2_server_root"
+        sandbox_root.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(APP_ROOT / "frontend", sandbox_root / "frontend")
+        shutil.copy2(APP_ROOT / "version.json", sandbox_root / "version.json")
+
+        server, ctx = create_server(sandbox_root, port=0)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{ctx.port}"
+
+        def call_json(method: str, path: str, body: dict | None = None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"X-Profile-Id": "1"}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        try:
+            st, grp = call_json("GET", "/api/phonetics/groups")
+            self.assertEqual(st, 200)
+            self.assertEqual(grp["summary"]["total_groups"], 8)
+            self.assertEqual(grp["summary"]["ear_done"], 0)
+
+            st, comp_ear = call_json("POST", "/api/phonetics/complete", {
+                "group_id": "short_i_vs_long_i",
+                "mode": "ear",
+                "correct": 9,
+                "total": 10,
+            })
+            self.assertEqual(st, 200)
+            self.assertGreater(comp_ear["xp_earned"], 0)
+            self.assertEqual(comp_ear["accuracy_pct"], 90)
+
+            st, comp_spk = call_json("POST", "/api/phonetics/complete", {
+                "group_id": "short_i_vs_long_i",
+                "mode": "speak",
+                "correct": 7,
+                "total": 8,
+            })
+            self.assertEqual(st, 200)
+            self.assertGreater(comp_spk["xp_earned"], 0)
+
+            st, grp2 = call_json("GET", "/api/phonetics/groups")
+            self.assertEqual(st, 200)
+            self.assertEqual(grp2["summary"]["ear_done"], 10)
+            self.assertEqual(grp2["summary"]["speak_done"], 8)
+            self.assertEqual(grp2["summary"]["mastered_groups"], 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_13_stage3_i1_radar_and_sentence_mining(self):
+        from backend.text_analyzer import analyze_text_coverage, lemmatize_en
+
+        # 1. Lemmatizer checks (irregulars, plurals, -ing, -ed, contractions)
+        self.assertEqual(lemmatize_en("went"), "go")
+        self.assertEqual(lemmatize_en("children"), "child")
+        self.assertEqual(lemmatize_en("running"), "run")
+        self.assertEqual(lemmatize_en("studies"), "study")
+        self.assertEqual(lemmatize_en("don't"), "do")
+        self.assertEqual(lemmatize_en("won't"), "will")
+
+        # 2. Coverage analyzer & mark-known boost
+        sample = [
+            "We went to the ancient labyrinth where mysterious shadows whispered silently.",
+            "The labyrinth felt eerie and enigmatic, yet we kept walking through the labyrinth.",
+        ]
+        res1 = analyze_text_coverage(sample, known_vocab_map={}, user_known_lemmas=set(), top_n=10)
+        self.assertGreater(res1["total_tokens"], 15)
+        self.assertGreater(res1["unique_unknown"], 0)
+        self.assertEqual(res1["top_unknown"][0]["lemma"], "labyrinth")
+        self.assertEqual(res1["top_unknown"][0]["count"], 3)
+
+        # Marking 'labyrinth' as known increases coverage_pct and removes it from top_unknown
+        res2 = analyze_text_coverage(sample, known_vocab_map={}, user_known_lemmas={"labyrinth"}, top_n=10)
+        self.assertGreater(res2["coverage_pct"], res1["coverage_pct"])
+        self.assertFalse(any(x["lemma"] == "labyrinth" for x in res2["top_unknown"]))
+
+        # 3. Sentence Mining 2.0 metadata persistence through DB + background enrichment + update_word!
+        sandbox_root = self.tmp_path / "stage3_server_root"
+        sandbox_root.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(APP_ROOT / "frontend", sandbox_root / "frontend")
+        shutil.copy2(APP_ROOT / "version.json", sandbox_root / "version.json")
+
+        server, ctx = create_server(sandbox_root, port=0)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{ctx.port}"
+
+        def call_json(method: str, path: str, body: dict | None = None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"X-Profile-Id": "1"}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        try:
+            # Save a word with YouTube Sentence Mining metadata
+            st, saved = call_json("POST", "/api/reader/quick-save", {
+                "text": "serendipity",
+                "translation": "щасливий випадок",
+                "context_sentence": "Finding that old bookstore was pure serendipity.",
+                "category": "YouTube: TED",
+                "source_type": "youtube",
+                "source_video_id": "UF8uR6Z6KLc",
+                "source_start_sec": 124.5,
+                "source_end_sec": 130.2,
+                "source_title": "Steve Jobs Stanford Speech",
+            })
+            self.assertEqual(st, 201)
+            wid = saved["word"]["id"]
+            ex0 = saved["word"]["examples"][0]
+            self.assertEqual(ex0["source_type"], "youtube")
+            self.assertEqual(ex0["source_video_id"], "UF8uR6Z6KLc")
+            self.assertAlmostEqual(ex0["source_start_sec"], 124.5, places=1)
+            self.assertAlmostEqual(ex0["source_end_sec"], 130.2, places=1)
+
+            # Verify instant translation & enrich_word_missing_fields preserves YouTube clip metadata!
+            self.assertTrue(ex0["uk"])
+            ctx.db.enrich_word_missing_fields(
+                word_id=wid,
+                enriched={"examples": [{"en": "Life is full of serendipity.", "uk": "Життя сповнене щасливих випадків."}]},
+                replace_en_set=set(),
+                context_en="Finding that old bookstore was pure serendipity.",
+                context_uk="Знайти ту стару книгарню було справжнім щасливим випадком.",
+            )
+            after_enr = ctx.db.get_word(wid, 1)
+            self.assertEqual(after_enr["examples"][0]["source_video_id"], "UF8uR6Z6KLc")
+            self.assertTrue(after_enr["examples"][0]["uk"])
+
+            # Verify HTTP /api/analyzer/coverage & /api/analyzer/mark-known
+            st, cov1 = call_json("POST", "/api/analyzer/coverage", {
+                "text_blocks": sample,
+                "translate_top": False,
+                "top_n": 10,
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(cov1["top_unknown"][0]["lemma"], "labyrinth")
+
+            st, mk = call_json("POST", "/api/analyzer/mark-known", {"lemmas": ["labyrinth"]})
+            self.assertEqual(st, 200)
+            self.assertEqual(mk["added"], 1)
+
+            st, cov2 = call_json("POST", "/api/analyzer/coverage", {
+                "text_blocks": sample,
+                "translate_top": False,
+                "top_n": 10,
+            })
+            self.assertEqual(st, 200)
+            self.assertGreater(cov2["coverage_pct"], cov1["coverage_pct"])
+
+            # Verify /api/analyzer/coverage by video_id directly (returns YouTube cue timestamps!)
+            ctx.db.upsert_youtube_video({
+                "video_id": "testVid0001",
+                "title": "Test TED Talk",
+                "channel": "TED",
+                "duration_sec": 120,
+                "thumbnail_url": "",
+                "cues": [
+                    {"start": 5.0, "end": 9.5, "text": "The ancient labyrinth had mysterious corridors."},
+                    {"start": 10.0, "end": 14.0, "text": "Walking through that labyrinth felt extraordinary."},
+                ],
+                "uk_cues": [],
+                "caption_source": "manual",
+            })
+            st, cov_vid = call_json("POST", "/api/analyzer/coverage", {
+                "video_id": "testVid0001",
+                "translate_top": False,
+                "top_n": 10,
+            })
+            self.assertEqual(st, 200)
+            self.assertGreater(cov_vid["total_tokens"], 5)
+            self.assertEqual(cov_vid["top_unknown"][0]["source_video_id"], "testVid0001")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_14_stage4_stories_and_roleplay_fsrs_safety(self):
+        from backend.roleplay_service import detect_used_mission_words
+
+        # 1. Word-form & phrasal verb usage detector
+        sample_missions = [
+            {"id": 1, "word": "negotiate", "spelling_variants": []},
+            {"id": 2, "word": "figure out", "spelling_variants": []},
+            {"id": 3, "word": "choose", "spelling_variants": ["chose", "chosen"]},
+        ]
+        found = detect_used_mission_words(
+            "Yesterday we negotiated the contract and finally figured out which option she chose.",
+            sample_missions,
+            already_used_ids=[],
+        )
+        self.assertEqual(set(found), {1, 2, 3})
+
+        # 2. Live HTTP end-to-end with deterministic mocked AIService (verifies Stories, Roleplay & ZERO FSRS mutation!)
+        sandbox_root = self.tmp_path / "stage4_server_root"
+        sandbox_root.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(APP_ROOT / "frontend", sandbox_root / "frontend")
+        shutil.copy2(APP_ROOT / "version.json", sandbox_root / "version.json")
+
+        server, ctx = create_server(sandbox_root, port=0)
+        # Enable AI config & mock LLM responses deterministically
+        ctx.db.set_app_setting("ai_provider", "gemini")
+        ctx.db.set_app_setting("ai_api_key", "test-mock-key")
+
+        def fake_story_llm(prompt, **kwargs):
+            return {
+                "title": "The Midnight Negotiation",
+                "summary_uk": "Захоплива історія про нічну угоду в старому готелі.",
+                "paragraphs": [
+                    "It was a vivid evening when Claire decided to negotiate a bold deal at the Grand Hotel.",
+                    "Her consistent effort finally led to an unexpected breakthrough before midnight.",
+                ],
+            }, ""
+
+        def fake_roleplay_llm(messages, **kwargs):
+            return {
+                "review": {
+                    "status": "minor",
+                    "corrected": "I would like to negotiate a better price for this consistent service.",
+                    "errors_uk": ["Краще використати артикль «a» перед «better price»."],
+                    "natural_native": "Could we work out a slightly better rate for ongoing service?",
+                    "tip_uk": "Чудове вживання ділової лексики!",
+                },
+                "reply": "That sounds reasonable! What kind of timeline did you have in mind?",
+                "reply_uk": "Звучить розумно! Які терміни ви мали на увазі?",
+            }, ""
+
+        ctx.ai.call_json_detailed = fake_story_llm  # type: ignore[method-assign]
+        ctx.ai.call_chat_json = fake_roleplay_llm  # type: ignore[method-assign]
+
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{ctx.port}"
+
+        def call_json(method: str, path: str, body: dict | None = None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"X-Profile-Id": "1"}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        try:
+            # A) Personalized Story generation & Save to Library
+            st, st_res = call_json("POST", "/api/stories/generate", {
+                "genre": "detective",
+                "length_mode": "medium",
+                "cefr": "B1",
+                "word_pool": "smart",
+                "word_count": 12,
+            })
+            self.assertEqual(st, 201)
+            story = st_res["story"]
+            self.assertEqual(story["title"], "The Midnight Negotiation")
+            self.assertEqual(len(story["paragraphs"]), 2)
+
+            st, lib_res = call_json("POST", f"/api/stories/{story['id']}/save-to-library", {})
+            self.assertEqual(st, 200)
+            self.assertTrue(lib_res["book"]["id"])
+
+            # B) Roleplay Studio: 10 mission cards, turn review, XP gain, and STRICT ZERO FSRS MUTATION!
+            with ctx.db.connect() as conn:
+                fsrs_before = [dict(r) for r in conn.execute("SELECT * FROM user_word_progress ORDER BY profile_id, word_id").fetchall()]
+            xp_before = ctx.db.get_profile(1)["xp"]
+
+            st, rp_start = call_json("POST", "/api/roleplay/start", {
+                "scenario_id": "job_interview",
+                "cefr": "B1",
+                "card_count": 10,
+                "selection_mode": "thematic",
+            })
+            self.assertEqual(st, 201)
+            rp_sess = rp_start["session"]
+            self.assertEqual(len(rp_sess["mission_words"]), 10)
+            w0 = rp_sess["mission_words"][0]["word"]
+            w1 = rp_sess["mission_words"][1]["word"]
+
+            st, turn = call_json("POST", f"/api/roleplay/{rp_sess['id']}/message", {
+                "text": f"I really want to {w0} and make sure we stay {w1} during the project.",
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(len(turn["newly_used_ids"]), 2)
+            self.assertGreaterEqual(turn["xp_gained"], 35)  # 5 turn + 2*15 missions
+            self.assertTrue(turn["review"]["natural_native"])
+            self.assertTrue(turn["reply"])
+
+            # Verify XP increased while FSRS user_word_progress stayed 100% UNCHANGED!
+            xp_after = ctx.db.get_profile(1)["xp"]
+            self.assertGreater(xp_after, xp_before)
+            with ctx.db.connect() as conn:
+                fsrs_after = [dict(r) for r in conn.execute("SELECT * FROM user_word_progress ORDER BY profile_id, word_id").fetchall()]
+            self.assertEqual(fsrs_before, fsrs_after)
+
+            st, fin = call_json("POST", f"/api/roleplay/{rp_sess['id']}/finish", {})
+            self.assertEqual(st, 200)
+            self.assertEqual(fin["session"]["status"], "completed")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_15_stage5_36_grammar_depth_and_cefr_placement(self):
+        from backend.grammar_data import GRAMMAR_TOPICS
+        from backend.grammar_engine import generate_exercises
+        from backend.placement_service import PLACEMENT_QUESTIONS
+
+        # 1. All 36 grammar topics must have valid procedural exercise generators!
+        self.assertEqual(len(GRAMMAR_TOPICS), 36)
+        for topic in GRAMMAR_TOPICS:
+            exs = generate_exercises(topic["id"], count=5)
+            self.assertGreaterEqual(len(exs), 4, f"Topic {topic['id']} generated too few exercises")
+            for ex in exs:
+                self.assertTrue(ex.get("prompt") and ex.get("answer"))
+
+        # 2. Live HTTP end-to-end: Depth Hub, Quizzes, Word Families, CEFR Placement (0%, 50%, 100%) & Radar
+        sandbox_root = self.tmp_path / "stage5_server_root"
+        sandbox_root.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(APP_ROOT / "frontend", sandbox_root / "frontend")
+        shutil.copy2(APP_ROOT / "version.json", sandbox_root / "version.json")
+
+        server, ctx = create_server(sandbox_root, port=0)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{ctx.port}"
+
+        def call_json(method: str, path: str, body: dict | None = None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"X-Profile-Id": "1"}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        try:
+            st, gr_topics = call_json("GET", "/api/grammar/topics")
+            self.assertEqual(st, 200)
+            self.assertEqual(gr_topics["summary"]["total_topics"], 36)
+
+            st, depth = call_json("GET", "/api/depth/hub")
+            self.assertEqual(st, 200)
+            self.assertGreaterEqual(depth["counts"]["collocations"], 30)
+            self.assertGreaterEqual(depth["counts"]["phrasal_verbs"], 30)
+            self.assertGreaterEqual(depth["counts"]["false_friends"], 25)
+
+            for kind in ("mixed", "collocations", "phrasal_verbs", "false_friends"):
+                st, q = call_json("GET", f"/api/depth/quiz?kind={kind}&count=6")
+                self.assertEqual(st, 200)
+                self.assertEqual(len(q["items"]), 6)
+
+            # Curated Word Family lookup (exact + reverse alias "decision" -> "decide")
+            st, wf = call_json("GET", "/api/depth/word-family?word=decision")
+            self.assertEqual(st, 200)
+            self.assertEqual(wf["root"], "decide")
+            self.assertGreaterEqual(len(wf["family"]), 4)
+            self.assertGreaterEqual(len(wf["nuances"]), 2)
+
+            # CEFR Placement Test: edge scores 0%, ~50%, and 100%
+            st, pl = call_json("GET", "/api/placement")
+            self.assertEqual(st, 200)
+            self.assertEqual(len(pl["questions"]), 18)
+
+            all_wrong = {q["id"]: 3 for q in PLACEMENT_QUESTIONS}
+            st, res0 = call_json("POST", "/api/placement/submit", {"answers": all_wrong})
+            self.assertEqual(st, 201)
+            self.assertEqual(res0["result"]["overall_cefr"], "A1")
+
+            half_right = {q["id"]: (0 if i % 2 == 0 else 2) for i, q in enumerate(PLACEMENT_QUESTIONS)}
+            st, res50 = call_json("POST", "/api/placement/submit", {"answers": half_right})
+            self.assertEqual(st, 201)
+            self.assertIn(res50["result"]["overall_cefr"], ("B1", "B1+"))
+
+            all_right = {q["id"]: 0 for q in PLACEMENT_QUESTIONS}
+            st, res100 = call_json("POST", "/api/placement/submit", {"answers": all_right})
+            self.assertEqual(st, 201)
+            self.assertEqual(res100["result"]["overall_cefr"], "C1")
+            self.assertGreaterEqual(res100["result"]["estimated_vocab_size"], 6000)
+
+            # Weak-spot radar & bootstrap integration
+            st, boot = call_json("GET", "/api/bootstrap")
+            self.assertEqual(st, 200)
+            self.assertEqual(boot["radar"]["latest_cefr"]["overall_cefr"], "C1")
+            self.assertGreaterEqual(len(boot["radar"]["spots"]), 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_16_stage6_extension_v2_integrity(self):
+        ext_dir = APP_ROOT / "extension"
+        manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], "2.0.0")
+        js_list = manifest["content_scripts"][0]["js"]
+        self.assertIn("content.js", js_list)
+        self.assertIn("web_translator.js", js_list)
+        for fname in ("background.js", "content.js", "web_translator.js", "popup.html", "popup.js"):
+            fpath = ext_dir / fname
+            self.assertTrue(fpath.is_file(), f"Missing extension file: {fname}")
+            self.assertGreater(fpath.stat().st_size, 500)
 
 
 if __name__ == "__main__":

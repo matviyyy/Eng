@@ -513,6 +513,7 @@ class DiscoveryService:
         translation: str = "",
         context_sentence: str = "",
         category: str = "Читалка",
+        source_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         clean = re.sub(r"\s+", " ", (text or "")).strip(" .,!?;:\"'()[]{}«»—–-")
         if not clean:
@@ -528,12 +529,33 @@ class DiscoveryService:
         cefr = fast.get("cefr") or "B1"
 
         # If a real context sentence from the book/video/fact was captured, place it as Example #1!
-        initial_examples: list[dict[str, str]] = []
+        initial_examples: list[dict[str, Any]] = []
         ctx_clean = re.sub(r"\s+", " ", (context_sentence or "")).strip()
         saved_ctx_en = ""
-        if ctx_clean and 10 <= len(ctx_clean) <= 280 and clean.lower() in ctx_clean.lower():
-            initial_examples.append({"en": ctx_clean, "uk": ""})
-            saved_ctx_en = ctx_clean
+        if ctx_clean and 6 <= len(ctx_clean) <= 320 and (clean.lower() in ctx_clean.lower() or (source_meta and source_meta.get("source_video_id"))):
+            ctx_uk_now = ""
+            if isinstance(source_meta, dict) and source_meta.get("context_uk"):
+                ctx_uk_now = str(source_meta.get("context_uk") or "").strip()
+            if not ctx_uk_now:
+                try:
+                    tr_res = _batch_translate_en_uk([ctx_clean])
+                    ctx_uk_now = (tr_res[0] or "").strip() if tr_res else ""
+                except Exception:
+                    ctx_uk_now = ""
+            ex_entry: dict[str, Any] = {"en": ctx_clean, "uk": ctx_uk_now}
+            if isinstance(source_meta, dict):
+                if source_meta.get("source_type"):
+                    ex_entry["source_type"] = str(source_meta["source_type"]).strip()
+                if source_meta.get("source_video_id"):
+                    ex_entry["source_video_id"] = str(source_meta["source_video_id"]).strip()
+                if source_meta.get("source_start_sec") is not None:
+                    ex_entry["source_start_sec"] = round(max(0.0, float(source_meta["source_start_sec"])), 2)
+                if source_meta.get("source_end_sec") is not None:
+                    ex_entry["source_end_sec"] = round(max(0.0, float(source_meta["source_end_sec"])), 2)
+                if source_meta.get("source_title"):
+                    ex_entry["source_title"] = str(source_meta["source_title"]).strip()[:140]
+            initial_examples.append(ex_entry)
+            saved_ctx_en = "" if ctx_uk_now else ctx_clean
 
         examples_3, temp_fb_en, needs_bg = self.dictionary.ensure_three_examples_instant(
             word=fast.get("word") or clean,

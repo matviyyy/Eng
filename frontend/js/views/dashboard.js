@@ -383,6 +383,40 @@ export async function renderDashboardView(container, app) {
         </div>
       </div>
     </div>
+
+    <!-- Weak-Spot Radar & CEFR Level Profile -->
+    ${(() => {
+      const radar = app.state.radar || { latest_cefr: null, spots: [] };
+      const lc = radar.latest_cefr;
+      const spots = radar.spots || [];
+      return `
+        <div class="card" style="margin-top:20px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:14px;">
+            <div>
+              <h2 style="font-size:16.5px; font-weight:700; color:var(--text);">🎯 Радар слабких місць та твій рівень CEFR</h2>
+              <p style="font-size:12.5px; color:var(--text-secondary); margin-top:2px;">
+                ${lc
+                  ? `Останній тест: <strong>${esc(lc.overall_cefr)}</strong> (~${Number(lc.estimated_vocab_size || 0).toLocaleString('uk-UA')} слів · Словник ${esc(lc.vocab_cefr)} · Граматика ${esc(lc.grammar_cefr)} · Аудіювання ${esc(lc.listening_cefr)})`
+                  : 'Пройди 5-хвилинний діагностичний тест рівня, щоб побачити свій профіль по Словнику, Граматиці й Аудіюванню!'}
+              </p>
+            </div>
+            <button class="btn btn-primary btn-sm" id="dash-open-cefr">
+              ${lc ? `📊 Рівень ${esc(lc.overall_cefr)} · Перескласти` : '📊 Тест рівня CEFR (5 хв)'}
+            </button>
+          </div>
+
+          <div class="grid-3">
+            ${spots.map((sp, i) => `
+              <div class="radar-spot-card" style="border-left:3px solid var(--${esc(sp.color || 'accent')});">
+                <div style="font-weight:700; font-size:14px; margin-bottom:4px;">${esc(sp.icon)} ${esc(sp.title)}</div>
+                <div style="font-size:12.5px; color:var(--text-secondary); line-height:1.45; margin-bottom:10px; flex:1;">${esc(sp.detail)}</div>
+                <button class="btn btn-secondary btn-sm" data-radar-idx="${i}" style="align-self:flex-start;">${esc(sp.cta)}</button>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    })()}
   `;
 
   // Event bindings
@@ -453,6 +487,21 @@ export async function renderDashboardView(container, app) {
   container.querySelector('#dash-all-ach')?.addEventListener('click', () => {
     sfx.click();
     app.navigate('stats');
+  });
+
+  container.querySelector('#dash-open-cefr')?.addEventListener('click', () => {
+    sfx.click();
+    app.navigate('depth', { tab: 'placement' });
+  });
+
+  const radarSpots = app.state.radar?.spots || [];
+  container.querySelectorAll('[data-radar-idx]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sp = radarSpots[Number(btn.dataset.radarIdx)];
+      if (!sp) return;
+      sfx.click();
+      app.navigate(sp.route || 'depth', sp.params || {});
+    });
   });
 
   container.querySelectorAll('[data-switch-prof]').forEach((btn) => {

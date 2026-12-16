@@ -1,11 +1,94 @@
 /**
- * Procedural Web Audio SFX + Dual Voice Pronunciation (Dictionary MP3 + Web Speech API) + Confetti.
+ * Procedural Web Audio SFX + Hybrid Natural Pronunciation Engine + Confetti.
+ *
+ * Pronunciation priority:
+ *  1. Optional Gemini Studio Neural TTS (/api/tts/gemini, disk-cached WAV) when user selects 'gemini'.
+ *  2. Cached human-spoken Dictionary MP3 (/api/tts/proxy?url=...) for normal-speed words (<= 2 words).
+ *  3. Smart Browser Neural Voices (Web Speech API) ranked strictly:
+ *       Tier 1: Microsoft Online (Natural) (Ava, Andrew, Emma, Brian, Sonia, Ryan, Libby...)
+ *       Tier 2: Google US/UK English, Enhanced / Premium / Siri Neural voices
+ *       Tier 3: Other en-* voices (explicitly demoting legacy robotic David/Zira/Mark to last resort!)
  */
 
 let audioCtx = null;
 let soundEnabled = true;
 let voiceAccent = 'en-US';
 let speechRate = 1.0;
+let ttsEngine = 'auto'; // 'auto' | 'gemini' | 'browser'
+let preferredVoiceName = '';
+let geminiVoice = 'Aoede';
+let geminiTtsAvailable = false;
+
+let activeAudioEl = null;
+let cachedVoices = [];
+const voiceListeners = new Set();
+
+function refreshVoicesList() {
+  if (!('speechSynthesis' in window)) return [];
+  const raw = window.speechSynthesis.getVoices() || [];
+  if (raw.length) {
+    cachedVoices = raw;
+    voiceListeners.forEach((cb) => {
+      try { cb(getAvailableEnglishVoices()); } catch {}
+    });
+  }
+  return cachedVoices;
+}
+
+if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+  refreshVoicesList();
+  try {
+    window.speechSynthesis.addEventListener?.('voiceschanged', refreshVoicesList);
+    if (!window.speechSynthesis.onvoiceschanged) {
+      window.speechSynthesis.onvoiceschanged = refreshVoicesList;
+    }
+  } catch {}
+}
+
+function scoreVoice(v, targetAccent) {
+  const lang = (v.lang || '').toLowerCase().replace('_', '-');
+  const name = (v.name || '');
+  const target = (targetAccent || 'en-US').toLowerCase();
+  const isRobotic = /\b(david|zira|mark|hazel|george|susan|heera|ravi)\b/i.test(name) && !/natural|online/i.test(name);
+
+  let score = 0;
+  // Accent match
+  if (lang === target) score += 100;
+  else if (lang.startsWith(target.slice(0, 5))) score += 80;
+  else if (lang.startsWith('en')) score += 30;
+  else return -1;
+
+  // Quality tier (Neural/Natural ALWAYS outranks legacy Windows SAPI)
+  if (/online\s*\(natural\)|\bnatural\b/i.test(name)) score += 260;
+  else if (/google\s+(us|uk)\s+english/i.test(name)) score += 210;
+  else if (/neural|enhanced|premium|siri|wavenet/i.test(name)) score += 190;
+  else if (/ava|andrew|emma|brian|sonia|ryan|libby|aria|jenny|guy|natasha/i.test(name)) score += 160;
+  else if (/google/i.test(name)) score += 140;
+
+  if (isRobotic) score -= 120;
+  return score;
+}
+
+export function getAvailableEnglishVoices(accent = voiceAccent) {
+  const all = cachedVoices.length ? cachedVoices : refreshVoicesList();
+  const en = all.filter((v) => /^en[-_]/i.test(v.lang || '') || (v.lang || '').toLowerCase() === 'en');
+  return en
+    .map((v) => ({
+      name: v.name,
+      lang: (v.lang || '').replace('_', '-'),
+      isNatural: /online\s*\(natural\)|\bnatural\b|google|neural|enhanced|premium|siri/i.test(v.name || ''),
+      score: scoreVoice(v, accent),
+      voice: v,
+    }))
+    .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+}
+
+export function onVoicesReady(cb) {
+  voiceListeners.add(cb);
+  const list = getAvailableEnglishVoices();
+  if (list.length) cb(list);
+  return () => voiceListeners.delete(cb);
+}
 
 function getCtx() {
   if (!soundEnabled) return null;
@@ -19,10 +102,35 @@ function getCtx() {
   return audioCtx;
 }
 
-export function configureAudio({ enabled, accent, rate }) {
+export function configureAudio({
+  enabled,
+  accent,
+  rate,
+  engine,
+  preferredVoice,
+  gemVoice,
+  geminiAvailable,
+} = {}) {
   if (enabled !== undefined) soundEnabled = Boolean(enabled);
   if (accent) voiceAccent = accent;
   if (rate) speechRate = Number(rate) || 1.0;
+  if (engine !== undefined) ttsEngine = engine || 'auto';
+  if (preferredVoice !== undefined) preferredVoiceName = String(preferredVoice || '');
+  if (gemVoice !== undefined) geminiVoice = String(gemVoice || 'Aoede');
+  if (geminiAvailable !== undefined) geminiTtsAvailable = Boolean(geminiAvailable);
+}
+
+export function stopSpeech() {
+  if (activeAudioEl) {
+    try {
+      activeAudioEl.pause();
+      activeAudioEl.src = '';
+    } catch {}
+    activeAudioEl = null;
+  }
+  try {
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  } catch {}
 }
 
 function playTone(freq, duration = 0.14, type = 'sine', gainVal = 0.13, delay = 0) {
@@ -69,42 +177,110 @@ export const sfx = {
   },
 };
 
-export function speakEnglish(text, { audioUrl = '', slow = false, onStart, onEnd } = {}) {
+function playUrlAudio(url, { playbackRate = 1.0, onStart, onEnd, onFail } = {}) {
+  try {
+    stopSpeech();
+    const a = new Audio(url);
+    a.playbackRate = Math.max(0.55, Math.min(1.5, Number(playbackRate || 1.0)));
+    activeAudioEl = a;
+    let settled = false;
+    const fail = () => {
+      if (settled) return;
+      settled = true;
+      if (activeAudioEl === a) activeAudioEl = null;
+      onFail?.();
+    };
+    a.onplaying = () => onStart?.();
+    a.onended = () => {
+      if (settled) return;
+      settled = true;
+      if (activeAudioEl === a) activeAudioEl = null;
+      onEnd?.();
+    };
+    a.onerror = fail;
+    const p = a.play();
+    if (p && typeof p.catch === 'function') p.catch(fail);
+  } catch {
+    onFail?.();
+  }
+}
+
+export function speakEnglish(text, { audioUrl = '', slow = false, forceGemini = false, onStart, onEnd } = {}) {
   const clean = (text || '').trim();
   if (!clean) return;
 
-  // Use real Dictionary MP3 for normal-speed single word if available
-  if (audioUrl && !slow && clean.split(' ').length <= 2) {
-    try {
-      const a = new Audio(audioUrl);
-      onStart?.();
-      a.onended = () => onEnd?.();
-      a.onerror = () => speakTTS(clean, slow, onStart, onEnd);
-      a.play().catch(() => speakTTS(clean, slow, onStart, onEnd));
-      return;
-    } catch {
-      // Fallback to SpeechSynthesis
-    }
+  const rateVal = slow ? Math.max(0.58, speechRate * 0.7) : speechRate;
+
+  // 1. Optional Studio Gemini Neural TTS (when explicitly selected & Gemini API key is configured)
+  if ((forceGemini || ttsEngine === 'gemini') && geminiTtsAvailable) {
+    const q = new URLSearchParams({
+      text: clean,
+      voice: geminiVoice || 'Aoede',
+      accent: voiceAccent || 'en-US',
+      slow: slow ? '1' : '0',
+    });
+    playUrlAudio(`/api/tts/gemini?${q.toString()}`, {
+      playbackRate: slow ? 1.0 : Math.max(0.75, Math.min(1.3, speechRate)),
+      onStart,
+      onEnd,
+      onFail: () => speakViaDictionaryOrBrowser(clean, audioUrl, slow, rateVal, onStart, onEnd),
+    });
+    return;
   }
-  speakTTS(clean, slow, onStart, onEnd);
+
+  speakViaDictionaryOrBrowser(clean, audioUrl, slow, rateVal, onStart, onEnd);
 }
 
-function speakTTS(text, slow, onStart, onEnd) {
+function speakViaDictionaryOrBrowser(clean, audioUrl, slow, rateVal, onStart, onEnd) {
+  // 2. Real Human Dictionary MP3 (cached locally via /api/tts/proxy) for normal-speed single words
+  if (audioUrl && !slow && clean.split(/\s+/).length <= 2) {
+    const proxied = `/api/tts/proxy?url=${encodeURIComponent(audioUrl)}`;
+    playUrlAudio(proxied, {
+      playbackRate: 1.0,
+      onStart,
+      onEnd,
+      onFail: () => {
+        // Fallback to direct URL if host is outside proxy allowlist, then browser neural TTS
+        playUrlAudio(audioUrl, {
+          playbackRate: 1.0,
+          onStart,
+          onEnd,
+          onFail: () => speakTTS(clean, rateVal, onStart, onEnd),
+        });
+      },
+    });
+    return;
+  }
+
+  // 3. Smart Browser Neural Voice (Web Speech API)
+  speakTTS(clean, rateVal, onStart, onEnd);
+}
+
+function pickBestBrowserVoice() {
+  const ranked = getAvailableEnglishVoices(voiceAccent);
+  if (!ranked.length) return null;
+  if (preferredVoiceName) {
+    const exact = ranked.find((x) => x.name === preferredVoiceName);
+    if (exact) return exact.voice;
+  }
+  return ranked[0].voice;
+}
+
+function speakTTS(text, rateVal, onStart, onEnd) {
   if (!('speechSynthesis' in window)) {
     onEnd?.();
     return;
   }
   try {
-    window.speechSynthesis.cancel();
+    stopSpeech();
     const u = new SpeechSynthesisUtterance(text);
-    u.lang = voiceAccent;
-    u.rate = slow ? Math.max(0.55, speechRate * 0.68) : speechRate;
-    const voices = window.speechSynthesis.getVoices();
-    const preferred =
-      voices.find((v) => v.lang.toLowerCase() === voiceAccent.toLowerCase() && /natural|google|zira|david|aria|jenny|sonia|ryan/i.test(v.name)) ||
-      voices.find((v) => v.lang.toLowerCase().startsWith(voiceAccent.toLowerCase())) ||
-      voices.find((v) => v.lang.toLowerCase().startsWith('en'));
-    if (preferred) u.voice = preferred;
+    u.lang = voiceAccent || 'en-US';
+    u.rate = Math.max(0.55, Math.min(1.5, Number(rateVal || 1.0)));
+    const chosen = pickBestBrowserVoice();
+    if (chosen) {
+      u.voice = chosen;
+      if (chosen.lang) u.lang = chosen.lang;
+    }
     u.onstart = () => onStart?.();
     u.onend = () => onEnd?.();
     u.onerror = () => onEnd?.();

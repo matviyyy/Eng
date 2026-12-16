@@ -1,0 +1,19 @@
+{
+  "name": "LexiQuest — Вивчення англійської",
+  "short_name": "LexiQuest",
+  "description": "Персональний посібник для вивчення англійської: FSRS-арена, Академія Граматики, Читалка та YouTube-Кіно.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f8f9fc",
+  "theme_color": "#5b4ee6",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -10,8 +10,10 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from backend.ai_service import AIService
 from backend.database import Database
 from backend.dictionary_service import _batch_translate_en_uk
+from backend.grammar_advanced_pack import EXTRA_TOPIC_USAGE_HINTS
 from backend.grammar_data import GRAMMAR_TOPICS_BY_ID
 from backend.grammar_engine import generate_exercises
 
@@ -37,20 +39,16 @@ TOPIC_USAGE_HINTS: dict[str, tuple[str, str]] = {
     "prepositions_time_place": (r"\b(in|on|at)\b", "Використай прийменник in / on / at."),
     "countable_quantifiers": (r"\b(much|many|some|any|a lot of|a few|a little|few|little)\b", "Використай much / many / some / any / a few / a little."),
 }
+TOPIC_USAGE_HINTS.update(EXTRA_TOPIC_USAGE_HINTS)
 
 
 class GrammarService:
-    def __init__(self, db: Database):
+    def __init__(self, db: Database, ai: AIService | None = None):
         self.db = db
+        self.ai = ai or AIService(db)
 
     def get_ai_config(self) -> dict[str, Any]:
-        s = self.db.get_app_settings()
-        provider = (s.get("ai_provider") or "gemini").strip().lower()
-        key = (s.get("ai_api_key") or "").strip()
-        return {
-            "provider": provider if provider in ("gemini", "groq") else "gemini",
-            "configured": bool(key),
-        }
+        return self.ai.get_config()
 
     def check_sentence(self, sentence: str, topic_id: str = "", include_ai: bool = True) -> dict[str, Any]:
         text = re.sub(r"\s+", " ", (sentence or "")).strip()
@@ -165,67 +163,17 @@ class GrammarService:
         }
 
     # ------------------------------------------------------------------
-    # Optional Free AI Tutor (Google Gemini / Groq)
+    # Optional Free AI Tutor (delegated to shared AIService)
     # ------------------------------------------------------------------
 
     def _call_llm_json(self, prompt_text: str) -> dict[str, Any] | None:
-        s = self.db.get_app_settings()
-        provider = (s.get("ai_provider") or "gemini").strip().lower()
-        api_key = (s.get("ai_api_key") or "").strip()
-        if not api_key:
-            return None
-
-        try:
-            if provider == "groq":
-                body = json.dumps(
-                    {
-                        "model": "llama-3.3-70b-versatile",
-                        "messages": [
-                            {"role": "system", "content": "You are an expert English grammar tutor for Ukrainian learners. Always respond with valid JSON only."},
-                            {"role": "user", "content": prompt_text},
-                        ],
-                        "temperature": 0.4,
-                        "response_format": {"type": "json_object"},
-                    }
-                ).encode("utf-8")
-                req = urllib.request.Request(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    data=body,
-                    method="POST",
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                        "User-Agent": "LexiQuest/1.3",
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=14.0) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                content = data["choices"][0]["message"]["content"]
-            else:
-                # Google Gemini 2.5 Flash (free tier)
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={urllib.parse.quote(api_key)}"
-                body = json.dumps(
-                    {
-                        "contents": [{"parts": [{"text": prompt_text}]}],
-                        "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"},
-                    }
-                ).encode("utf-8")
-                req = urllib.request.Request(
-                    url,
-                    data=body,
-                    method="POST",
-                    headers={"Content-Type": "application/json", "User-Agent": "LexiQuest/1.3"},
-                )
-                with urllib.request.urlopen(req, timeout=14.0) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                content = data["candidates"][0]["content"]["parts"][0]["text"]
-
-            # Strip markdown code fences if any
-            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.IGNORECASE)
-            parsed = json.loads(cleaned)
-            return parsed if isinstance(parsed, dict) else None
-        except Exception:
-            return None
+        return self.ai.call_json(
+            prompt_text,
+            system_prompt="You are an expert English grammar tutor for Ukrainian learners. Always respond with valid JSON only.",
+            temperature=0.4,
+            max_tokens=1600,
+            timeout=16.0,
+        )
 
     def _ai_review_sentence(self, sentence: str, topic_id: str = "") -> dict[str, Any] | None:
         topic = GRAMMAR_TOPICS_BY_ID.get(topic_id, {})

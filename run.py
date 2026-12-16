@@ -56,15 +56,22 @@ def find_available_port(preferred: int = 8795) -> int:
     return preferred
 
 
-def launch_app_window(url: str) -> None:
-    """Open LexiQuest in a clean Chrome/Edge desktop app window, falling back to default browser."""
-    candidates = [
-        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Google" / "Chrome" / "Application" / "chrome.exe",
-        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Google" / "Chrome" / "Application" / "chrome.exe",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+def launch_app_window(url: str, preferred_browser: str = "auto") -> None:
+    """Open LexiQuest in a clean Edge/Chrome desktop app window, falling back to default browser."""
+    edge_candidates = [
         Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
         Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
     ]
+    chrome_candidates = [
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+    ]
+    # Edge natively bundles 20+ free studio Microsoft Online (Natural) English voices!
+    if preferred_browser == "chrome":
+        candidates = chrome_candidates + edge_candidates
+    else:
+        candidates = edge_candidates + chrome_candidates
     for exe in candidates:
         if exe.exists():
             try:
@@ -134,7 +141,8 @@ def main() -> None:
     print("=" * 56)
 
     if not args.no_browser:
-        threading.Timer(0.55, lambda: launch_app_window(local_url)).start()
+        pref_browser = ctx.db.get_app_settings().get("preferred_browser", "auto")
+        threading.Timer(0.55, lambda: launch_app_window(local_url, pref_browser)).start()
 
     try:
         server.serve_forever()

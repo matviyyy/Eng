@@ -8,10 +8,13 @@ import { esc } from './utils.js';
 import { renderAddWordView } from './views/add_word.js';
 import { cleanupCinemaListeners, renderCinemaView } from './views/cinema.js';
 import { renderDashboardView } from './views/dashboard.js';
+import { cleanupDepthListeners, renderDepthView } from './views/depth.js';
 import { renderDiscoverView } from './views/discover.js';
 import { cleanupGameListeners, renderGameView } from './views/game.js';
 import { renderGrammarView } from './views/grammar.js';
+import { cleanupPronunciationListeners, renderPronunciationView } from './views/pronunciation.js';
 import { cleanupReaderListeners, renderReaderView } from './views/reader.js';
+import { cleanupRoleplayListeners, renderRoleplayView } from './views/roleplay.js';
 import { openProfileEditorModal, renderSettingsView } from './views/settings.js';
 import { renderStatsView } from './views/stats.js';
 import { renderVocabularyView } from './views/vocabulary.js';
@@ -29,10 +32,13 @@ class LexiQuestApp {
       lastUpdateCheck: null,
       activeGame: null,
       activeGrammar: null,
+      ttsConfig: { gemini_tts_available: false, voices: [], cache: { files: 0, size_mb: 0, max_mb: 150 } },
+      preferredBrowser: 'auto',
     };
   }
 
   async init() {
+    this.registerServiceWorker();
     this.bindShellEvents();
     const ok = await this.refreshBootstrap();
     if (!ok) return;
@@ -49,6 +55,13 @@ class LexiQuestApp {
       await this.navigate('dashboard');
     }
     this.checkAutoUpdatesInBackground();
+  }
+
+  registerServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    const isSecure = window.location.protocol === 'https:' || /^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
+    if (!isSecure) return;
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
 
   setActiveGameState(gameState) {
@@ -83,6 +96,39 @@ class LexiQuestApp {
         sfx.click();
         this.navigate(btn.dataset.route);
       });
+    });
+
+    // Mobile Bottom Navigation & "More" Drawer
+    const moreSheet = document.querySelector('#mobile-more-sheet');
+    const closeMoreSheet = () => { if (moreSheet) moreSheet.hidden = true; };
+    document.querySelectorAll('#mobile-bottom-nav .mbn-item[data-route]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        sfx.click();
+        closeMoreSheet();
+        this.navigate(btn.dataset.route);
+      });
+    });
+    document.querySelector('#mbn-more-btn')?.addEventListener('click', () => {
+      sfx.click();
+      if (moreSheet) moreSheet.hidden = !moreSheet.hidden;
+    });
+    document.querySelector('#mbn-more-close')?.addEventListener('click', closeMoreSheet);
+    moreSheet?.addEventListener('click', (e) => {
+      if (e.target === moreSheet) closeMoreSheet();
+    });
+    document.querySelectorAll('#mobile-more-sheet .mobile-more-tile[data-route]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        sfx.click();
+        closeMoreSheet();
+        this.navigate(btn.dataset.route);
+      });
+    });
+    document.querySelector('#mbn-switch-profile')?.addEventListener('click', () => {
+      closeMoreSheet();
+      this.openProfileModal();
+    });
+    document.querySelector('#mbn-toggle-theme')?.addEventListener('click', () => {
+      document.querySelector('#btn-toggle-theme')?.click();
     });
 
     document.querySelector('#btn-toggle-theme')?.addEventListener('click', async () => {
@@ -134,6 +180,9 @@ class LexiQuestApp {
       this.state.activeGrammar = data.active_grammar || null;
       this.state.videoConfig = data.video_config || { vocaflare_configured: false };
       this.state.aiConfig = data.ai_config || { provider: 'gemini', configured: false };
+      this.state.ttsConfig = data.tts_config || { gemini_tts_available: false, voices: [], cache: { files: 0, size_mb: 0, max_mb: 150 } };
+      this.state.radar = data.radar || { latest_cefr: null, spots: [] };
+      this.state.preferredBrowser = data.preferred_browser || 'auto';
       if (data.profile) {
         setApiProfileId(data.profile.id);
         this.updateProfileState(data.profile);
@@ -181,6 +230,10 @@ class LexiQuestApp {
       enabled: profile.sound_enabled,
       accent: profile.voice_accent,
       rate: profile.speech_rate,
+      engine: profile.tts_engine || 'auto',
+      preferredVoice: profile.preferred_voice || '',
+      gemVoice: profile.gemini_voice || 'Aoede',
+      geminiAvailable: Boolean(this.state.ttsConfig?.gemini_tts_available),
     });
     this.renderSidebarHud();
   }
@@ -215,18 +268,22 @@ class LexiQuestApp {
       const wc = document.querySelector('#nav-words-count');
       if (wc) wc.textContent = s.total_words ?? 0;
       const dueBadge = document.querySelector('#nav-due-badge');
+      const mbnDue = document.querySelector('#mbn-due-badge');
       if (dueBadge) {
         const ag = this.state.activeGame;
         if (ag && ag.rounds?.length && ag.index < ag.rounds.length) {
           dueBadge.textContent = `▶ ${ag.index + 1}/${ag.rounds.length}`;
           dueBadge.style.background = 'var(--emerald)';
           dueBadge.hidden = false;
+          if (mbnDue) { mbnDue.textContent = '▶'; mbnDue.style.background = 'var(--emerald)'; mbnDue.hidden = false; }
         } else if (s.due_count > 0) {
           dueBadge.textContent = s.due_count;
           dueBadge.style.background = 'var(--rose)';
           dueBadge.hidden = false;
+          if (mbnDue) { mbnDue.textContent = s.due_count > 99 ? '99+' : s.due_count; mbnDue.style.background = 'var(--rose)'; mbnDue.hidden = false; }
         } else {
           dueBadge.hidden = true;
+          if (mbnDue) mbnDue.hidden = true;
         }
       }
     }
@@ -251,8 +308,19 @@ class LexiQuestApp {
     cleanupGameListeners();
     cleanupReaderListeners();
     cleanupCinemaListeners();
+    cleanupPronunciationListeners();
+    cleanupRoleplayListeners();
+    cleanupDepthListeners();
     this.route = route;
     document.querySelectorAll('#nav-list .nav-item').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.route === route);
+    });
+    const moreRoutes = new Set(['depth', 'roleplay', 'pronunciation', 'cinema', 'discover', 'add', 'vocabulary', 'stats', 'settings']);
+    document.querySelectorAll('#mobile-bottom-nav .mbn-item[data-route]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.route === route);
+    });
+    document.querySelector('#mbn-more-btn')?.classList.toggle('active', moreRoutes.has(route));
+    document.querySelectorAll('#mobile-more-sheet .mobile-more-tile[data-route]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.route === route);
     });
     const main = document.querySelector('#main-content');
@@ -265,6 +333,12 @@ class LexiQuestApp {
       await renderGameView(main, this, params);
     } else if (route === 'grammar') {
       await renderGrammarView(main, this, params);
+    } else if (route === 'pronunciation') {
+      await renderPronunciationView(main, this, params);
+    } else if (route === 'roleplay') {
+      await renderRoleplayView(main, this, params);
+    } else if (route === 'depth') {
+      await renderDepthView(main, this, params);
     } else if (route === 'reader') {
       await renderReaderView(main, this, params);
     } else if (route === 'cinema') {

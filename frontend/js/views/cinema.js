@@ -14,6 +14,7 @@
 import { api } from '../api.js';
 import { sfx } from '../audio.js';
 import { attachInteractiveText, closeInteractivePopover, prefetchTextWords, renderInteractiveText } from '../interactive_text.js';
+import { openPreteachModal, renderCoverageBarHtml } from '../preteach_modal.js';
 import { esc } from '../utils.js';
 
 let ytApiPromise = null;
@@ -483,6 +484,9 @@ export async function renderCinemaView(container, app, params = {}) {
           </div>
         </div>
 
+        <!-- i+1 Comprehension Coverage Radar Slot -->
+        <div id="cin-i1-slot"></div>
+
         <!-- Main 2-column Cinema Grid -->
         <div class="cinema-grid">
           <!-- Left: Video + Interactive Subtitles + Controls -->
@@ -555,6 +559,25 @@ export async function renderCinemaView(container, app, params = {}) {
       app,
       category: `YouTube: ${activeVideo.title.slice(0, 26)}`,
       getKnownWords: () => knownWords,
+      getSourceMeta: (anchorEl) => {
+        const row = anchorEl?.closest?.('.cin-cue-row');
+        let cIdx = row && row.dataset.cueIdx !== undefined ? Number(row.dataset.cueIdx) : -1;
+        if (cIdx < 0 || Number.isNaN(cIdx)) {
+          cIdx = peekCueIdx >= 0 ? peekCueIdx : (currentCueIdx >= 0 ? currentCueIdx : lastSpokenCueIdx);
+        }
+        const cue = cIdx >= 0 ? cues[cIdx] : null;
+        const startSec = cue ? Math.max(0, Number(cue.start || 0) - 0.4) : Math.max(0, getPlayerTime() - 2);
+        const endSec = cue ? Math.max(startSec + 2.5, Number(cue.end || startSec + 4) + 0.6) : startSec + 6;
+        const cachedUk = (cIdx >= 0 && ukCache.get(cIdx)) || (cue ? findMatchingUkCue(cue) : '') || '';
+        return {
+          source_type: 'youtube',
+          source_video_id: activeVideo.video_id,
+          source_start_sec: Number(startSec.toFixed(2)),
+          source_end_sec: Number(endSec.toFixed(2)),
+          source_title: activeVideo.title,
+          context_uk: cachedUk,
+        };
+      },
       onPopoverOpen: () => {
         if (prefs.autoPause && isPlayerPlaying()) {
           wasPlayingBeforePopover = true;
@@ -573,12 +596,48 @@ export async function renderCinemaView(container, app, params = {}) {
         if (updatedMap) {
           knownWords = updatedMap;
           updateSubtitleStage();
+          loadVideoRadar();
         }
         saveProgressNow(1);
       },
     };
     attachInteractiveText(container.querySelector('#cin-sub-stage'), attachOpts);
     attachInteractiveText(container.querySelector('#cin-transcript-list'), attachOpts);
+
+    // Load i+1 Comprehension Radar for this video's subtitle script
+    async function loadVideoRadar() {
+      const slot = container.querySelector('#cin-i1-slot');
+      if (!slot || !activeVideo || !cues.length) return;
+      try {
+        const res = await api.analyzeCoverage({
+          video_id: activeVideo.video_id,
+          translate_top: false,
+          top_n: 12,
+        });
+        if (container.querySelector('#cin-i1-slot') !== slot) return;
+        slot.innerHTML = renderCoverageBarHtml(res, 'cin-i1');
+        slot.querySelector('#cin-i1-preteach-btn')?.addEventListener('click', () => {
+          sfx.click();
+          try { activeYtPlayer?.pauseVideo(); } catch {}
+          openPreteachModal({
+            title: activeVideo.title,
+            analysisPayload: { video_id: activeVideo.video_id },
+            category: `YouTube: ${activeVideo.title.slice(0, 26)}`,
+            sourceType: 'youtube',
+            sourceTitle: activeVideo.title,
+            app,
+            onChanged: (updatedMap) => {
+              if (updatedMap) {
+                knownWords = updatedMap;
+                updateSubtitleStage();
+              }
+              loadVideoRadar();
+            },
+          });
+        });
+      } catch {}
+    }
+    loadVideoRadar();
 
     // Prefetch first 24 cues immediately so clicks are 0ms!
     prefetchUpcomingCues(0);

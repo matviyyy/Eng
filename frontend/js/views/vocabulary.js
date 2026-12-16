@@ -4,6 +4,7 @@
 
 import { api } from '../api.js';
 import { sfx, speakEnglish } from '../audio.js';
+import { openMemoryClipModal } from '../memory_clip.js';
 import { esc, formatNextReview, highlightWord, masteryDotsHtml, masteryLabel, retrievabilityBadgeHtml } from '../utils.js';
 import { openVideoPronunciationModal } from '../video_modal.js';
 
@@ -208,6 +209,13 @@ export async function renderVocabularyView(container, app, params = {}) {
                   <div class="example-mini" style="margin-top:0;">
                     <div class="example-mini-en">${highlightWord(ex1.en, w.word)}</div>
                     ${ex1.uk ? `<div class="example-mini-uk">${esc(ex1.uk)}</div>` : ''}
+                    ${ex1.source_video_id ? `
+                      <div style="margin-top:6px;">
+                        <button type="button" class="btn btn-outline-accent btn-sm" data-mem-clip="${w.id}" style="padding:3px 9px; font-size:11.5px;">
+                          🎬 Кліп із YouTube${ex1.source_title ? ` · ${esc(ex1.source_title.slice(0, 24))}` : ''}
+                        </button>
+                      </div>
+                    ` : ''}
                   </div>
                 ` : ''}
 
@@ -268,6 +276,24 @@ export async function renderVocabularyView(container, app, params = {}) {
       b.addEventListener('click', () => {
         const w = wordsCache.find((x) => x.id === Number(b.dataset.vid));
         if (w) openVideoPronunciationModal(w.word, app);
+      });
+    });
+
+    slot.querySelectorAll('[data-mem-clip]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const w = wordsCache.find((x) => x.id === Number(b.dataset.memClip));
+        const exClip = w?.examples?.find((e) => e.source_video_id);
+        if (w && exClip) {
+          openMemoryClipModal({
+            videoId: exClip.source_video_id,
+            startSec: exClip.source_start_sec,
+            endSec: exClip.source_end_sec,
+            sentenceEn: exClip.en,
+            sentenceUk: exClip.uk,
+            word: w.word,
+            sourceTitle: exClip.source_title,
+          }, app);
+        }
       });
     });
 
@@ -344,13 +370,20 @@ function openWordEditorModal(w, app, onChanged) {
       ${exs.map((ex, i) => `
         <div class="example-editor-card">
           <div class="example-editor-header">
-            <span>Приклад #${i + 1}</span>
-            <button type="button" class="btn btn-ghost btn-sm" data-m-say="${i}">🔊</button>
+            <span>Приклад #${i + 1}${ex.source_video_id ? ' · 🎬 YouTube кліп' : ''}</span>
+            <div style="display:flex; gap:6px; align-items:center;">
+              ${ex.source_video_id ? `<button type="button" class="btn btn-outline-accent btn-sm" data-m-clip="${i}" style="padding:3px 8px; font-size:11.5px;">🎬 Кліп</button>` : ''}
+              <button type="button" class="btn btn-ghost btn-sm" data-m-say="${i}">🔊</button>
+            </div>
           </div>
           <input class="input" id="me-ex-en-${i}" value="${esc(ex.en)}" placeholder="English sentence..." />
           <input class="input" id="me-ex-uk-${i}" value="${esc(ex.uk)}" placeholder="Український переклад..." />
         </div>
       `).join('')}
+
+      <div id="me-word-depth-box" class="word-depth-box">
+        <div style="font-size:12.5px; color:var(--text-muted);">🌳 Завантажуємо сім'ю слова та нюанси синонімів...</div>
+      </div>
 
       <label style="display:flex; align-items:center; gap:8px; font-size:13.5px; cursor:pointer;">
         <input type="checkbox" id="me-shared" ${w.is_shared ? 'checked' : ''} style="width:17px; height:17px;" />
@@ -371,6 +404,84 @@ function openWordEditorModal(w, app, onChanged) {
     modalEl.querySelectorAll('[data-m-say]').forEach((b) => {
       b.addEventListener('click', () => speakEnglish(modalEl.querySelector(`#me-ex-en-${b.dataset.mSay}`).value));
     });
+    modalEl.querySelectorAll('[data-m-clip]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const exClip = exs[Number(b.dataset.mClip)];
+        if (exClip?.source_video_id) {
+          openMemoryClipModal({
+            videoId: exClip.source_video_id,
+            startSec: exClip.source_start_sec,
+            endSec: exClip.source_end_sec,
+            sentenceEn: exClip.en,
+            sentenceUk: exClip.uk,
+            word: w.word,
+            sourceTitle: exClip.source_title,
+          }, app);
+        }
+      });
+    });
+
+    // Load Word Family & Synonym Nuances (instant offline/cached + 1-click AI deep breakdown)
+    const depthBox = modalEl.querySelector('#me-word-depth-box');
+    async function loadWordDepth(useAi = false) {
+      if (!depthBox) return;
+      if (useAi) {
+        depthBox.innerHTML = `<div style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--text-secondary);"><div class="spinner" style="width:14px; height:14px; border-width:2px;"></div><span>Аналізуємо сім'ю слова та синоніми (збережеться в кеш назавжди)...</span></div>`;
+      }
+      try {
+        const d = await api.getWordFamily(w.word, useAi);
+        const fam = d.family || [];
+        const nua = d.nuances || [];
+        const cols = d.collocations || [];
+        if (!fam.length && !nua.length) {
+          depthBox.innerHTML = `
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+              <span style="font-size:12.5px; color:var(--text-secondary);">🌳 <strong>Сім'я слова та нюанси синонімів</strong> (поки не в кеші)</span>
+              ${d.ai_configured
+                ? `<button type="button" class="btn btn-secondary btn-sm" id="me-depth-ai-btn">✨ Розібрати глибше (AI)</button>`
+                : `<span style="font-size:11.5px; color:var(--text-muted);">Підключи безкоштовний AI-ключ у Налаштуваннях для розбору будь-якого слова</span>`}
+            </div>
+          `;
+          depthBox.querySelector('#me-depth-ai-btn')?.addEventListener('click', () => loadWordDepth(true));
+          return;
+        }
+        depthBox.innerHTML = `
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <strong style="font-size:13px;">🌳 Сім'я слова та нюанси синонімів</strong>
+            <span class="chip" style="font-size:10.5px; padding:1px 7px;">${d.source === 'curated' ? 'Офлайн-база' : 'Кеш AI'}</span>
+          </div>
+          ${fam.length ? `
+            <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+              ${fam.map((f) => `
+                <button type="button" class="story-word-pill" data-depth-say="${esc(f.word)}" title="Прослухати">
+                  <span style="font-size:10.5px; color:var(--text-muted);">${esc(f.pos)}</span>
+                  <strong>${esc(f.word)}</strong>
+                  <span style="color:var(--accent);">${esc(f.uk)}</span>
+                </button>
+              `).join('')}
+            </div>
+          ` : ''}
+          ${nua.length ? `
+            <div style="display:flex; flex-direction:column; gap:4px; margin-bottom:6px; font-size:12.5px;">
+              ${nua.map((n) => `
+                <div><strong style="color:var(--emerald-text);">${esc(n.word)}</strong> — <span style="color:var(--text-secondary);">${esc(n.diff_uk)}</span></div>
+              `).join('')}
+            </div>
+          ` : ''}
+          ${cols.length ? `
+            <div style="font-size:12px; color:var(--text-muted);">
+              🔗 Колокації: ${cols.map((c) => `<strong style="color:var(--text);">${esc(c)}</strong>`).join(' · ')}
+            </div>
+          ` : ''}
+        `;
+        depthBox.querySelectorAll('[data-depth-say]').forEach((b) => {
+          b.addEventListener('click', () => speakEnglish(b.dataset.depthSay));
+        });
+      } catch (err) {
+        depthBox.innerHTML = `<div style="font-size:12px; color:var(--rose);">${esc(err.message)}</div>`;
+      }
+    }
+    loadWordDepth(false);
     modalEl.querySelector('#me-delete')?.addEventListener('click', async () => {
       if (!confirm(`Видалити слово «${w.word}» зі словника?`)) return;
       await api.deleteWord(w.id);

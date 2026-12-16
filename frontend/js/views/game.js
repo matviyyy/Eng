@@ -13,10 +13,12 @@
 
 import { api } from '../api.js';
 import { floatXp, launchConfetti, sfx, speakEnglish } from '../audio.js';
+import { openMemoryClipModal } from '../memory_clip.js';
+import { isSpeechRecognitionSupported, matchSpokenEnglish, startSpeechCapture } from '../speech.js';
 import { esc, formatNextReview, GAME_MODE_NAMES, highlightWord, levenshtein } from '../utils.js';
 import { openVideoPronunciationModal } from '../video_modal.js';
 
-const ALL_MODES = ['choice', 'cloze', 'letter_forge', 'sentence_architect', 'audio_radar', 'spell_recall', 'speed_match'];
+const ALL_MODES = ['choice', 'cloze', 'letter_forge', 'sentence_architect', 'audio_radar', 'spell_recall', 'voice_speak', 'speed_match'];
 
 const SESSION_TITLES = {
   learn_new: '🌱 Вивчення нових слів',
@@ -27,7 +29,15 @@ const SESSION_TITLES = {
 };
 
 let activeKeyHandler = null;
+let activeSpeechCtrl = null;
 let gameListenerVersion = 0;
+
+function stopActiveSpeech() {
+  if (activeSpeechCtrl) {
+    try { activeSpeechCtrl.abort(); } catch {}
+    activeSpeechCtrl = null;
+  }
+}
 
 function isTypingTarget(el) {
   if (!el || el.nodeType !== 1 || el.disabled) return false;
@@ -42,6 +52,7 @@ function isModalOpen() {
 
 export function cleanupGameListeners() {
   gameListenerVersion += 1;
+  stopActiveSpeech();
   if (activeKeyHandler) {
     window.removeEventListener('keydown', activeKeyHandler);
     activeKeyHandler = null;
@@ -92,7 +103,13 @@ export async function renderGameView(container, app, launchParams = {}) {
   if (![4, 6, 8, 10, 12].includes(newWordCount)) newWordCount = 6;
   let reviewLength = 'standard';
   let selectedCategory = '';
-  let enabledModes = new Set(ALL_MODES);
+  const micStatus = isSpeechRecognitionSupported();
+  let voicePrefOn = true;
+  try {
+    const savedPref = localStorage.getItem('lq_voice_rounds');
+    if (savedPref === '0') voicePrefOn = false;
+  } catch {}
+  let enabledModes = new Set(ALL_MODES.filter((m) => m !== 'voice_speak' || (micStatus.supported && voicePrefOn)));
 
   function renderLauncher() {
     const hasSaved = Boolean(savedGame && savedGame.rounds?.length && savedGame.index < savedGame.rounds.length);
@@ -102,7 +119,7 @@ export async function renderGameView(container, app, launchParams = {}) {
       <div class="page-header">
         <div>
           <h1 class="page-title">🎮 Ігрова Арена</h1>
-          <p class="page-subtitle">Усі 7 ігрових форматів і фінальний Бос в одній пригоді · прогрес сесії автоматично зберігається</p>
+          <p class="page-subtitle">Усі 8 ігрових форматів (включно з голосовим «Скажи вголос») і фінальний Бос в одній пригоді · прогрес сесії автоматично зберігається</p>
         </div>
         <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
           <span class="chip chip-amber">⚡ ${app.state.profile?.sparks ?? 0} Іскор</span>
@@ -267,9 +284,11 @@ export async function renderGameView(container, app, launchParams = {}) {
             ${ALL_MODES.map((m) => {
               const info = GAME_MODE_NAMES[m];
               const active = enabledModes.has(m);
-              return `<button class="chip chip-btn ${active ? 'chip-accent' : ''}" data-toggle-mode="${m}">${info.icon} ${info.title} ${active ? '✓' : ''}</button>`;
+              const voiceBlocked = m === 'voice_speak' && !micStatus.supported;
+              return `<button class="chip chip-btn ${active ? 'chip-accent' : ''}" data-toggle-mode="${m}" ${voiceBlocked ? `disabled title="${esc(micStatus.reason)}" style="opacity:0.5; cursor:not-allowed;"` : ''}>${info.icon} ${info.title} ${active ? '✓' : ''}</button>`;
             }).join('')}
           </div>
+          ${!micStatus.supported ? `<div style="font-size:12px; color:var(--text-muted); margin-top:8px;">🎙️ ${esc(micStatus.reason)}</div>` : ''}
         </div>
       </div>
     `;
@@ -354,10 +373,14 @@ export async function renderGameView(container, app, launchParams = {}) {
 
     container.querySelectorAll('[data-toggle-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (btn.disabled) return;
         sfx.click();
         const m = btn.dataset.toggleMode;
         if (enabledModes.has(m) && enabledModes.size > 1) enabledModes.delete(m);
         else enabledModes.add(m);
+        if (m === 'voice_speak') {
+          try { localStorage.setItem('lq_voice_rounds', enabledModes.has('voice_speak') ? '1' : '0'); } catch {}
+        }
         renderLauncher();
       });
     });
@@ -369,13 +392,21 @@ export async function renderGameView(container, app, launchParams = {}) {
 async function startQuest(container, app, opts) {
   container.innerHTML = `<div class="loading-splash"><div class="spinner"></div><p>Формуємо єдину ігрову пригоду...</p></div>`;
 
+  let defaultModes = ALL_MODES;
+  if (!opts.enabled_modes) {
+    const canMic = isSpeechRecognitionSupported().supported;
+    let prefOn = true;
+    try { if (localStorage.getItem('lq_voice_rounds') === '0') prefOn = false; } catch {}
+    if (!canMic || !prefOn) defaultModes = ALL_MODES.filter((m) => m !== 'voice_speak');
+  }
+
   let session;
   try {
     session = await api.startGameSession({
       session_type: opts.session_type || 'learn_new',
       length: opts.length || 'standard',
       word_count: opts.word_count ?? undefined,
-      enabled_modes: opts.enabled_modes || ALL_MODES,
+      enabled_modes: opts.enabled_modes || defaultModes,
       category: opts.category || '',
       word_ids: opts.word_ids || undefined,
     });
@@ -578,6 +609,7 @@ function runQuestLoop(container, app, run) {
     else if (r.mode === 'sentence_architect') mountSentenceArchitect(bodyEl, r);
     else if (r.mode === 'audio_radar') mountAudioRadar(bodyEl, r);
     else if (r.mode === 'spell_recall') mountSpellRecall(bodyEl, r);
+    else if (r.mode === 'voice_speak') mountVoiceSpeak(bodyEl, r);
     else if (r.mode === 'speed_match') mountSpeedMatchBoss(bodyEl, r);
   }
 
@@ -691,7 +723,9 @@ function runQuestLoop(container, app, run) {
         <div style="display:flex; flex-direction:column; gap:8px; flex-shrink:0;">
           <button class="btn btn-primary" id="btn-next-round">Далі →</button>
           <button class="btn btn-ghost btn-sm" id="btn-replay-fb">🔊 Вимова</button>
-          <button class="btn btn-ghost btn-sm" id="btn-video-fb">🎬 Відео</button>
+          ${ex?.source_video_id
+            ? `<button class="btn btn-secondary btn-sm" id="btn-mem-clip-fb">🎬 Мій кліп</button>`
+            : `<button class="btn btn-ghost btn-sm" id="btn-video-fb">🎬 Відео</button>`}
         </div>
       </div>
     `;
@@ -699,6 +733,17 @@ function runQuestLoop(container, app, run) {
     fbEl.querySelector('#btn-next-round')?.addEventListener('click', advance);
     fbEl.querySelector('#btn-replay-fb')?.addEventListener('click', () => {
       speakEnglish(ex ? ex.en : r.word, { audioUrl: ex ? '' : r.audio_url });
+    });
+    fbEl.querySelector('#btn-mem-clip-fb')?.addEventListener('click', () => {
+      openMemoryClipModal({
+        videoId: ex.source_video_id,
+        startSec: ex.source_start_sec,
+        endSec: ex.source_end_sec,
+        sentenceEn: ex.en,
+        sentenceUk: ex.uk,
+        word: r.word,
+        sourceTitle: ex.source_title,
+      }, app);
     });
     fbEl.querySelector('#btn-video-fb')?.addEventListener('click', () => {
       openVideoPronunciationModal(r.word, app);
@@ -1211,9 +1256,10 @@ function runQuestLoop(container, app, run) {
       <div class="game-prompt-sub">${esc(r.prompt_sub)}</div>
       <div class="sonic-stage">
         <button class="sonic-play-btn" id="sonic-play" title="Прослухати (Пробіл)">🔊</button>
-        <div style="display:flex; gap:8px;">
+        <div style="display:flex; gap:8px; flex-wrap:wrap; justify-content:center;">
           <button class="btn btn-secondary btn-sm" id="sonic-normal">▶ Звичайно</button>
           <button class="btn btn-ghost btn-sm" id="sonic-slow">🐢 Повільно (0.7x)</button>
+          ${r.example?.source_video_id ? `<button class="btn btn-outline-accent btn-sm" id="sonic-mem-clip">🎬 Почути реальний кліп</button>` : ''}
         </div>
       </div>
 
@@ -1240,6 +1286,17 @@ function runQuestLoop(container, app, run) {
     playBtn?.addEventListener('click', () => playAudio(false));
     el.querySelector('#sonic-normal')?.addEventListener('click', () => playAudio(false));
     el.querySelector('#sonic-slow')?.addEventListener('click', () => playAudio(true));
+    el.querySelector('#sonic-mem-clip')?.addEventListener('click', () => {
+      openMemoryClipModal({
+        videoId: r.example.source_video_id,
+        startSec: r.example.source_start_sec,
+        endSec: r.example.source_end_sec,
+        sentenceEn: '',
+        sentenceUk: '',
+        word: '',
+        sourceTitle: r.example.source_title,
+      }, app);
+    });
     setTimeout(() => playAudio(false), 180);
 
     function pick(idx) {
@@ -1327,6 +1384,158 @@ function runQuestLoop(container, app, run) {
     });
     el.querySelector('#sp-say')?.addEventListener('click', () => {
       usePowerup(10, () => speakEnglish(r.word, { audioUrl: r.audio_url }));
+    });
+  }
+
+  // ================= 7B. VOICE SPEAK ("🎙️ Скажи вголос") =================
+  function mountVoiceSpeak(el, r) {
+    const micCheck = isSpeechRecognitionSupported();
+    if (!micCheck.supported) {
+      // Seamless automatic switch to Spell Recall if resumed on phone HTTP or unsupported browser
+      r.mode = 'spell_recall';
+      r.mode_meta = { icon: '✍️', title: 'Майстер правопису' };
+      mountSpellRecall(el, r);
+      return;
+    }
+
+    let listening = false;
+    let retriesUsed = 0;
+
+    el.innerHTML = `
+      <div class="game-prompt-big" style="color:var(--accent);">${esc(r.translation)}</div>
+      <div class="game-prompt-sub">Вимов англійське слово вголос у мікрофон</div>
+      ${r.masked_sentence ? `
+        <div class="cloze-sentence-box" style="font-size:18px;">
+          <div>${esc(r.masked_sentence).replace('_____', '<span class="cloze-blank">_____</span>')}</div>
+          ${r.sentence_uk ? `<div style="font-size:13.5px; color:var(--text-secondary); margin-top:8px;">🇺🇦 ${esc(r.sentence_uk)}</div>` : ''}
+        </div>
+      ` : ''}
+
+      <div class="voice-capture-stage">
+        <button type="button" class="voice-mic-btn" id="vs-mic-btn" title="Натисни або Пробіл, щоб говорити">
+          <span class="voice-mic-icon">🎙️</span>
+        </button>
+        <div class="voice-status-line" id="vs-status">Натисни мікрофон (або <code>Пробіл</code>) та скажи слово англійською</div>
+        <div class="voice-heard-pill" id="vs-heard" hidden></div>
+        <div id="vs-hint-box" style="margin-top:6px;"></div>
+      </div>
+
+      <div class="powerup-bar" style="margin-top:14px;">
+        <button class="btn btn-ghost btn-sm" id="vs-hint-len">💡 Перші літери ${run.affectsProgress ? '(⚡ 10)' : ''}</button>
+        <button class="btn btn-ghost btn-sm" id="vs-say">🎧 Підслухати ${run.affectsProgress ? '(⚡ 10)' : ''}</button>
+        <button class="btn btn-secondary btn-sm" id="vs-mute-now" title="Замінити цей та наступні голосові раунди на текстові без штрафу">🔇 Не можу говорити зараз</button>
+      </div>
+    `;
+
+    const micBtn = el.querySelector('#vs-mic-btn');
+    const statusEl = el.querySelector('#vs-status');
+    const heardEl = el.querySelector('#vs-heard');
+
+    function setListeningUi(on) {
+      listening = on;
+      micBtn?.classList.toggle('listening', on);
+      if (on && statusEl) statusEl.innerHTML = '🔴 <strong>Слухаю...</strong> Скажи слово англійською';
+    }
+
+    function toggleCapture() {
+      if (answered) return;
+      if (listening) {
+        activeSpeechCtrl?.stop();
+        setListeningUi(false);
+        return;
+      }
+      const lang = app.state.profile?.voice_accent || 'en-US';
+      setListeningUi(true);
+      if (heardEl) {
+        heardEl.hidden = true;
+        heardEl.textContent = '';
+      }
+      activeSpeechCtrl = startSpeechCapture({
+        lang,
+        maxAlternatives: 5,
+        onInterim: (txt) => {
+          if (heardEl) {
+            heardEl.hidden = false;
+            heardEl.textContent = `… ${txt}`;
+          }
+        },
+        onResult: (alts) => {
+          setListeningUi(false);
+          activeSpeechCtrl = null;
+          if (answered) return;
+          const accepted = r.accepted_answers || [r.expected];
+          const match = matchSpokenEnglish(alts, accepted);
+          if (heardEl) {
+            heardEl.hidden = false;
+            heardEl.innerHTML = `Почуто: <strong>«${esc(alts[0] || match.heard)}»</strong>`;
+          }
+          if (match.matched) {
+            gradeRound(r, true, `🎙️ Розпізнано: <strong>${esc(alts[0] || r.expected)}</strong>`);
+            return;
+          }
+          if (retriesUsed < 1) {
+            retriesUsed += 1;
+            sfx.click();
+            if (statusEl) {
+              statusEl.innerHTML = `<span style="color:var(--amber);">👀 Почуто «${esc(alts[0] || '')}» — спробуй вимовити ще раз чіткіше!</span>`;
+            }
+            return;
+          }
+          gradeRound(r, false, `Почуто «${esc(alts[0] || '—')}», очікувалось: <strong>${esc(r.expected)}</strong> ${r.phonetic ? `(${esc(r.phonetic)})` : ''}`);
+        },
+        onError: (msg) => {
+          setListeningUi(false);
+          activeSpeechCtrl = null;
+          if (statusEl && !answered) statusEl.innerHTML = `<span style="color:var(--amber);">⚠️ ${esc(msg)}</span>`;
+        },
+        onEnd: () => {
+          setListeningUi(false);
+          activeSpeechCtrl = null;
+        },
+      });
+    }
+
+    micBtn?.addEventListener('click', toggleCapture);
+
+    el.querySelector('#vs-hint-len')?.addEventListener('click', (e) => {
+      usePowerup(10, () => {
+        e.target.disabled = true;
+        const prefix = r.expected.slice(0, Math.min(3, Math.ceil(r.expected.length / 2)));
+        const hb = el.querySelector('#vs-hint-box');
+        if (hb) hb.innerHTML = `<span class="chip chip-amber">💡 Починається на: <strong>${esc(prefix)}…</strong> (${r.expected.length} літер)</span>`;
+      });
+    });
+
+    el.querySelector('#vs-say')?.addEventListener('click', () => {
+      usePowerup(10, () => {
+        stopActiveSpeech();
+        setListeningUi(false);
+        speakEnglish(r.word, { audioUrl: r.audio_url });
+      });
+    });
+
+    el.querySelector('#vs-mute-now')?.addEventListener('click', () => {
+      if (answered) return;
+      sfx.click();
+      stopActiveSpeech();
+      // Convert current AND all remaining voice_speak rounds in this session to spell_recall without penalty!
+      for (let i = run.index; i < run.rounds.length; i++) {
+        if (run.rounds[i].mode === 'voice_speak') {
+          run.rounds[i].mode = 'spell_recall';
+          run.rounds[i].mode_meta = { icon: '✍️', title: 'Майстер правопису' };
+        }
+      }
+      persistProgress();
+      app.toast('🔇 Голосові раунди замінено на текстові до кінця цієї сесії', 'info');
+      renderRound();
+    });
+
+    setGameKeyHandler((e) => {
+      if (answered) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        toggleCapture();
+      }
     });
   }
 

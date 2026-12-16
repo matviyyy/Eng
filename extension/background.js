@@ -1,7 +1,8 @@
 /**
- * LexiQuest Cinema Chrome Extension — MV3 Service Worker
- * - Proxies all requests to local LexiQuest server (http://127.0.0.1:8795) to avoid HTTPS mixed-content blocks on Kinogo iframes!
- * - Bridges top-page movie title (e.g. kinogo.*) with nested cross-origin video player iframes (Alloha, Collaps, HDVB, Ashdi, PlayerJS...).
+ * LexiQuest Everywhere Chrome Extension (v2.0) — MV3 Service Worker
+ * - Proxies all requests to local LexiQuest server (http://127.0.0.1:8795) with X-Profile-Id header!
+ * - Proxies human dictionary audio as Data URLs so HTTPS pages never hit Mixed-Content blocks.
+ * - Bridges top-page movie title (e.g. kinogo.*) with nested cross-origin video player iframes.
  */
 
 const DEFAULT_API_BASE = 'http://127.0.0.1:8795';
@@ -9,21 +10,24 @@ const DEFAULT_API_BASE = 'http://127.0.0.1:8795';
 // Per-tab top page metadata (title & url from kinogo top frame -> shared with player iframe!)
 const tabMeta = new Map();
 
-async function getApiBase() {
+async function getApiConfig() {
   try {
-    const res = await chrome.storage.local.get(['lq_api_base']);
-    return (res.lq_api_base || DEFAULT_API_BASE).replace(/\/+$/, '');
+    const res = await chrome.storage.local.get(['lq_api_base', 'lq_profile_id']);
+    return {
+      base: (res.lq_api_base || DEFAULT_API_BASE).replace(/\/+$/, ''),
+      profileId: res.lq_profile_id ? String(res.lq_profile_id) : '',
+    };
   } catch {
-    return DEFAULT_API_BASE;
+    return { base: DEFAULT_API_BASE, profileId: '' };
   }
 }
 
 async function callLexiApi(path, method = 'GET', body = null) {
-  const base = await getApiBase();
-  const opts = {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-  };
+  const { base, profileId } = await getApiConfig();
+  const headers = { 'Content-Type': 'application/json' };
+  if (profileId) headers['X-Profile-Id'] = profileId;
+
+  const opts = { method, headers };
   if (body !== null && method !== 'GET') {
     opts.body = JSON.stringify(body);
   }
@@ -33,6 +37,21 @@ async function callLexiApi(path, method = 'GET', body = null) {
     throw new Error(data.error || `HTTP ${resp.status}`);
   }
   return data;
+}
+
+async function fetchAudioAsDataUrl(audioUrl) {
+  const { base } = await getApiConfig();
+  const proxied = `${base}/api/tts/proxy?url=${encodeURIComponent(audioUrl)}`;
+  const resp = await fetch(proxied);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const buf = await resp.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  const ctype = (resp.headers.get('Content-Type') || 'audio/mpeg').split(';')[0];
+  return `data:${ctype};base64,${btoa(bin)}`;
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -91,7 +110,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  // Forward subtitle payload from popup directly to ALL frames of the active tab (finds the Kinogo player iframe!)
+  if (msg.type === 'LQ_AUDIO_DATA_URL') {
+    fetchAudioAsDataUrl(String(msg.url || ''))
+      .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
   if (msg.type === 'LQ_PUSH_SUBS_TO_TAB') {
     const tid = msg.tabId;
     if (!tid) {
@@ -105,8 +130,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       movieTitle: msg.movieTitle || '',
       subtitleMode: msg.subtitleMode || 'peek',
     }).catch(() => {});
-    // Broadcast to all frames via webNavigation-free tabs.sendMessage?
-    // Note: chrome.tabs.sendMessage delivers to ALL frames in the tab when frameId is omitted!
     sendResponse({ ok: true });
     return false;
   }

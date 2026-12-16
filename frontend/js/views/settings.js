@@ -3,7 +3,7 @@
  */
 
 import { api } from '../api.js';
-import { configureAudio, sfx, speakEnglish } from '../audio.js';
+import { configureAudio, getAvailableEnglishVoices, onVoicesReady, sfx, speakEnglish } from '../audio.js';
 import { esc } from '../utils.js';
 
 const AVATAR_OPTIONS = ['🦁', '🦋', '🦊', '🐼', '🐱', '🦄', '🦉', '🐯', '🌟', '🚀', '🌸', '👑'];
@@ -15,6 +15,9 @@ export async function renderSettingsView(container, app) {
   const p = app.state.profile || {};
   const upd = app.state.updateConfig || (await api.getUpdateConfig());
   const net = app.state.network || {};
+  let ttsCfg = app.state.ttsConfig || { gemini_tts_available: false, voices: [], cache: { files: 0, size_mb: 0, max_mb: 150 } };
+  let prefBrowser = app.state.preferredBrowser || 'auto';
+  let unsubscribeVoices = null;
 
   let checkResult = app.state.lastUpdateCheck || null;
 
@@ -173,6 +176,50 @@ export async function renderSettingsView(container, app) {
               </div>
             </div>
 
+            <div class="voice-studio-box">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+                <span style="font-weight:700; font-size:13px;">🎙️ Студія Природної Озвучки</span>
+                <span class="chip chip-emerald" style="font-size:11px; padding:2px 8px;">
+                  Кеш аудіо: ${ttsCfg.cache?.files || 0} файлів (${ttsCfg.cache?.size_mb || 0} МБ)
+                </span>
+              </div>
+
+              <div class="grid-2" style="margin-bottom:10px;">
+                <div>
+                  <label class="label">Рушій озвучення</label>
+                  <select class="select" id="ps-tts-engine">
+                    <option value="auto" ${(p.tts_engine || 'auto') === 'auto' ? 'selected' : ''}>⭐ Авто (Словниковий MP3 + Нейронний браузер)</option>
+                    <option value="gemini" ${p.tts_engine === 'gemini' ? 'selected' : ''} ${ttsCfg.gemini_tts_available ? '' : 'disabled'}>
+                      ✨ Gemini Studio Neural TTS ${ttsCfg.gemini_tts_available ? '(доступно)' : '(потрібен ключ Gemini)'}
+                    </option>
+                    <option value="browser" ${p.tts_engine === 'browser' ? 'selected' : ''}>🌐 Тільки голос браузера</option>
+                  </select>
+                </div>
+                <div id="ps-voice-slot">
+                  <label class="label">Голос браузера (Natural — зверху)</label>
+                  <select class="select" id="ps-preferred-voice">
+                    <option value="">✨ Автовибір найкращого Natural-голосу</option>
+                  </select>
+                </div>
+              </div>
+
+              <div id="ps-gemini-voice-row" style="margin-bottom:10px; ${(p.tts_engine === 'gemini' && ttsCfg.gemini_tts_available) ? '' : 'display:none;'}">
+                <label class="label">Студійний голос Gemini Neural</label>
+                <select class="select" id="ps-gemini-voice">
+                  ${(ttsCfg.voices || []).map((v) => `
+                    <option value="${esc(v.id)}" ${(p.gemini_voice || 'Aoede') === v.id ? 'selected' : ''}>
+                      ${esc(v.name)} — ${esc(v.style)}
+                    </option>
+                  `).join('')}
+                </select>
+              </div>
+
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; color:var(--text-secondary);">
+                <span>💡 У <strong>Microsoft Edge</strong> вбудовано 20+ безкоштовних нейронних голосів <em>Online (Natural)</em> (Ava, Andrew, Sonia, Ryan).</span>
+                ${(ttsCfg.cache?.files || 0) > 0 ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-clear-tts-cache" style="padding:4px 9px; font-size:11.5px;">🧹 Очистити кеш</button>` : ''}
+              </div>
+            </div>
+
             <div style="display:flex; gap:16px; flex-wrap:wrap;">
               <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:13.5px;">
                 <input type="checkbox" id="ps-sound" ${p.sound_enabled ? 'checked' : ''} style="width:17px; height:17px;" />
@@ -184,7 +231,7 @@ export async function renderSettingsView(container, app) {
               </select>
             </div>
 
-            <div style="display:flex; gap:10px;">
+            <div style="display:flex; gap:10px; flex-wrap:wrap;">
               <button type="submit" class="btn btn-primary">💾 Зберегти налаштування</button>
               <button type="button" class="btn btn-ghost" id="btn-test-voice">🔊 Перевірити голос</button>
             </div>
@@ -192,22 +239,39 @@ export async function renderSettingsView(container, app) {
         </div>
 
         <div class="card">
-          <div class="card-title"><span>📡 Wi-Fi Доступ вдвох та Резервні копії</span></div>
+          <div class="card-title"><span>📱 Мобільний PWA по Wi-Fi, Браузер та Бекапи</span></div>
           <p style="font-size:13px; color:var(--text-secondary); line-height:1.5; margin-bottom:14px;">
-            Увімкни доступ у локальній Wi-Fi мережі, щоб твоя дівчина могла відкрити LexiQuest зі свого ноутбука чи телефону за адресою нижче — ваші профілі працюватимуть паралельно на одній базі!
+            Увімкни доступ у домашньому Wi-Fi та відскануй QR-код камерою телефону — LexiQuest відкриється у мобільній версії (можна натиснути <strong>«Додати на головний екран»</strong> як додаток)!
           </p>
 
           <label style="display:flex; align-items:center; gap:9px; cursor:pointer; font-size:14px; margin-bottom:12px;">
             <input type="checkbox" id="lan-toggle" ${net.lan_enabled ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--emerald);" />
-            <span>📡 Дозволити підключення з інших пристроїв у домашньому Wi-Fi</span>
+            <span>📡 Дозволити підключення з телефону / 2-го пристрою в Wi-Fi</span>
           </label>
 
-          <div class="example-mini" style="margin-bottom:16px;">
-            <div style="font-size:12px; color:var(--text-muted);">Адреса для 2-го пристрою (потрібен перезапуск після зміни перемикача):</div>
-            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:4px;">
-              <code style="font-size:14px; font-weight:700; color:var(--sky);">${esc(net.lan_url || 'http://127.0.0.1:8765')}</code>
-              <button class="btn btn-ghost btn-sm" id="btn-copy-lan">📋 Копіювати</button>
+          <div class="lan-qr-card" style="margin-bottom:16px;">
+            ${net.lan_qr_svg ? `<div class="qr-box" title="Відскануй камерою телефону">${net.lan_qr_svg}</div>` : ''}
+            <div style="flex:1; min-width:180px;">
+              <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">
+                Адреса для телефону / ноутбука (після зміни перемикача перезапусти сервер):
+              </div>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                <code style="font-size:14px; font-weight:700; color:var(--sky); word-break:break-all;">${esc(net.lan_url || 'http://127.0.0.1:8795')}</code>
+                <button class="btn btn-ghost btn-sm" id="btn-copy-lan">📋 Копіювати</button>
+              </div>
+              <div style="font-size:11.5px; color:var(--text-muted); line-height:1.45;">
+                Статус сервера: <strong>${net.bound_host === '0.0.0.0' ? '🟢 Відкрито у Wi-Fi' : '🔒 Тільки цей ПК (127.0.0.1)'}</strong>
+              </div>
             </div>
+          </div>
+
+          <div style="margin-bottom:14px; padding-top:12px; border-top:1px solid var(--border);">
+            <label class="label">Вікно запуску на ПК (при відкритті через LexiQuest.vbs)</label>
+            <select class="select" id="app-pref-browser">
+              <option value="auto" ${prefBrowser === 'auto' ? 'selected' : ''}>⭐ Авто — Microsoft Edge (20+ безкоштовних Natural-голосів)</option>
+              <option value="edge" ${prefBrowser === 'edge' ? 'selected' : ''}>🌊 Microsoft Edge</option>
+              <option value="chrome" ${prefBrowser === 'chrome' ? 'selected' : ''}>🌐 Google Chrome</option>
+            </select>
           </div>
 
           <div style="display:flex; gap:10px; flex-wrap:wrap; padding-top:10px; border-top:1px solid var(--border);">
@@ -256,7 +320,9 @@ export async function renderSettingsView(container, app) {
           <input class="input" id="ai-api-key" type="password" style="flex:1; min-width:220px;"
             placeholder="${app.state.aiConfig?.configured ? '•••••••••••••••• (введи новий або залиш порожнім, щоб очистити)' : 'Встав API-ключ Gemini або Groq (необов\'язково)...'}" />
           <button class="btn btn-primary btn-sm" type="submit">💾 Зберегти</button>
+          ${app.state.aiConfig?.configured ? `<button class="btn btn-secondary btn-sm" type="button" id="btn-test-ai">🧪 Перевірити ключ</button>` : ''}
         </form>
+        <div id="ai-test-result" style="margin-top:10px;"></div>
       </div>
     `;
 
@@ -487,10 +553,65 @@ export async function renderSettingsView(container, app) {
     rateInp?.addEventListener('input', () => (container.querySelector('#rate-val-lbl').textContent = `${Number(rateInp.value).toFixed(2)}x`));
     updateMonthForecast();
 
+    // Populate dynamic ranked Browser Neural Voices dropdown
+    const accentSel = container.querySelector('#ps-accent');
+    const voiceSel = container.querySelector('#ps-preferred-voice');
+    const engineSel = container.querySelector('#ps-tts-engine');
+    const gemVoiceRow = container.querySelector('#ps-gemini-voice-row');
+    const gemVoiceSel = container.querySelector('#ps-gemini-voice');
+
+    function populateBrowserVoices() {
+      if (!voiceSel) return;
+      const acc = accentSel?.value || p.voice_accent || 'en-US';
+      const curSelected = voiceSel.dataset.selected ?? (p.preferred_voice || '');
+      const list = getAvailableEnglishVoices(acc);
+      const natural = list.filter((v) => v.isNatural);
+      const standard = list.filter((v) => !v.isNatural);
+      let html = `<option value="">✨ Автовибір найкращого Natural-голосу${natural[0] ? ` (${esc(natural[0].name.replace(/Microsoft | Online \(Natural\)/gi, '').trim())})` : ''}</option>`;
+      if (natural.length) {
+        html += `<optgroup label="⭐ Природні нейронні голоси (Рекомендовано)">`
+          + natural.map((v) => `<option value="${esc(v.name)}" ${v.name === curSelected ? 'selected' : ''}>⭐ ${esc(v.name)} (${esc(v.lang)})</option>`).join('')
+          + `</optgroup>`;
+      }
+      if (standard.length) {
+        html += `<optgroup label="Стандартні системні голоси">`
+          + standard.map((v) => `<option value="${esc(v.name)}" ${v.name === curSelected ? 'selected' : ''}>${esc(v.name)} (${esc(v.lang)})</option>`).join('')
+          + `</optgroup>`;
+      }
+      voiceSel.innerHTML = html;
+    }
+
+    if (unsubscribeVoices) {
+      unsubscribeVoices();
+      unsubscribeVoices = null;
+    }
+    unsubscribeVoices = onVoicesReady(() => populateBrowserVoices());
+    populateBrowserVoices();
+
+    accentSel?.addEventListener('change', () => populateBrowserVoices());
+    voiceSel?.addEventListener('change', () => { voiceSel.dataset.selected = voiceSel.value; });
+    engineSel?.addEventListener('change', () => {
+      if (gemVoiceRow) {
+        gemVoiceRow.style.display = (engineSel.value === 'gemini' && ttsCfg.gemini_tts_available) ? '' : 'none';
+      }
+    });
+
+    container.querySelector('#btn-clear-tts-cache')?.addEventListener('click', async () => {
+      const res = await api.clearTtsCache();
+      ttsCfg = { ...ttsCfg, cache: res.cache };
+      app.state.ttsConfig = ttsCfg;
+      app.toast(`Очищено ${res.removed || 0} аудіофайлів із кешу`, 'info');
+      render();
+    });
+
     container.querySelector('#btn-test-voice')?.addEventListener('click', () => {
       configureAudio({
-        accent: container.querySelector('#ps-accent').value,
+        accent: accentSel.value,
         rate: Number(rateInp.value),
+        engine: engineSel?.value || 'auto',
+        preferredVoice: voiceSel?.value || '',
+        gemVoice: gemVoiceSel?.value || 'Aoede',
+        geminiAvailable: Boolean(ttsCfg.gemini_tts_available),
       });
       speakEnglish('Learning English every day feels effortless and fun!');
     });
@@ -502,13 +623,23 @@ export async function renderSettingsView(container, app) {
         daily_new_limit: Number(newLimInp.value),
         target_retention: Number(container.querySelector('#ps-retention').value),
         same_day_hours: Number(container.querySelector('#ps-sameday').value),
-        voice_accent: container.querySelector('#ps-accent').value,
+        voice_accent: accentSel.value,
         speech_rate: Number(rateInp.value),
+        tts_engine: engineSel?.value || 'auto',
+        preferred_voice: voiceSel?.value || '',
+        gemini_voice: gemVoiceSel?.value || 'Aoede',
         sound_enabled: container.querySelector('#ps-sound').checked,
         theme: container.querySelector('#ps-theme').value,
       });
       if (res.profile) app.updateProfileState(res.profile);
-      app.toast('Особисті та FSRS налаштування збережено!', 'ok');
+      app.toast('Особисті, FSRS та голосові налаштування збережено!', 'ok');
+    });
+
+    container.querySelector('#app-pref-browser')?.addEventListener('change', async (e) => {
+      prefBrowser = e.target.value;
+      await api.saveAppSettings({ preferred_browser: prefBrowser });
+      app.state.preferredBrowser = prefBrowser;
+      app.toast('Вибір браузера для запуску збережено!', 'ok');
     });
 
     // LAN & Backup
@@ -549,9 +680,36 @@ export async function renderSettingsView(container, app) {
       const key = container.querySelector('#ai-api-key').value.trim();
       const res = await api.saveAppSettings({ ai_provider: provider, ai_api_key: key });
       app.state.aiConfig = res.ai_config || { provider, configured: Boolean(key) };
+      if (res.tts_config) {
+        ttsCfg = res.tts_config;
+        app.state.ttsConfig = ttsCfg;
+        app.updateProfileState(app.state.profile);
+      }
       sfx.correct(2);
       app.toast(key ? `AI-репетитор (${provider.toUpperCase()}) активовано!` : 'AI-ключ очищено (працює безкоштовний LanguageTool).', 'ok');
       render();
+    });
+
+    container.querySelector('#btn-test-ai')?.addEventListener('click', async () => {
+      const btn = container.querySelector('#btn-test-ai');
+      const box = container.querySelector('#ai-test-result');
+      btn.disabled = true;
+      btn.textContent = '⏳ Перевіряємо...';
+      try {
+        const res = await api.testAiConnection();
+        if (box) {
+          box.innerHTML = `<div class="example-mini" style="border-left-color:${res.ok ? 'var(--emerald)' : 'var(--rose)'};">
+            <strong>${res.ok ? '✅' : '⚠️'} ${esc(res.message || '')}</strong>
+          </div>`;
+        }
+        if (res.ok) sfx.correct(2);
+        else sfx.wrong();
+      } catch (err) {
+        if (box) box.innerHTML = `<div class="example-mini" style="border-left-color:var(--rose);"><strong>⚠️ ${esc(err.message)}</strong></div>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '🧪 Перевірити ключ';
+      }
     });
   }
 

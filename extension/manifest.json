@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "LexiQuest Cinema — Субтитри для Kinogo",
-  "version": "1.0.0",
-  "description": "Інтерактивні англійські субтитри для фільмів і серіалів на Kinogo (та будь-яких сайтах із відео): режим «На слух» (S), миттєвий переклад слів і 1-клік збереження в LexiQuest.",
+  "name": "LexiQuest Everywhere — Англійська на сайтах і відео",
+  "version": "2.0.0",
+  "description": "Миттєвий переклад слів і фраз на будь-яких сайтах (Reddit, BBC, Wikipedia, статті) + інтерактивні англійські субтитри для фільмів на Kinogo та 1-клік збереження у LexiQuest.",
   "permissions": ["storage", "activeTab"],
   "host_permissions": [
     "http://127.0.0.1:8795/*",
@@ -12,13 +12,13 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "LexiQuest Cinema — Субтитри",
+    "default_title": "LexiQuest Everywhere",
     "default_popup": "popup.html"
   },
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
-      "js": ["content.js"],
+      "js": ["content.js", "web_translator.js"],
       "all_frames": true,
       "run_at": "document_idle"
     }

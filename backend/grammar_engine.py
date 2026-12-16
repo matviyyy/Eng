@@ -746,6 +746,11 @@ TOPIC_GENERATORS = {
     "inversion_wishes": lambda f: _gen_from_bank("inversion_wishes", INVERSION_WISH_ITEMS, f),
 }
 
+from backend.grammar_advanced_pack import EXTRA_GRAMMAR_BANKS
+
+for _extra_tid, _extra_bank in EXTRA_GRAMMAR_BANKS.items():
+    TOPIC_GENERATORS[_extra_tid] = (lambda _t, _b: lambda f: _gen_from_bank(_t, _b, f))(_extra_tid, _extra_bank)
+
 
 def generate_exercises(topic_id: str, count: int = 8, mode: str = "mixed", cefr: str = "") -> list[dict[str, Any]]:
     """Generates `count` deduplicated procedural exercises for a topic, a CEFR level, or mixed all."""

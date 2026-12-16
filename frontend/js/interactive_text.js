@@ -150,7 +150,7 @@ function positionPopover(pop, rect) {
 export function attachInteractiveText(rootEl, opts = {}) {
   if (!rootEl) return;
 
-  function renderPopoverContent(pop, clean, res, contextSentence, anchorRect) {
+  function renderPopoverContent(pop, clean, res, contextSentence, anchorRect, anchorEl = null) {
     const alts = (res.alt_translations || []).filter((a) => a && a !== res.translation).slice(0, 3);
     const knownMap = opts.getKnownWords ? opts.getKnownWords() : null;
     const isSaved = Boolean(res.in_vocabulary || (knownMap && knownMap[(res.text || clean).toLowerCase()]));
@@ -209,6 +209,7 @@ export function attachInteractiveText(rootEl, opts = {}) {
       saveBtn.textContent = '⏳ Зберігаємо...';
       try {
         const curProg = opts.getProgress ? opts.getProgress() : {};
+        const srcMeta = opts.getSourceMeta ? (opts.getSourceMeta(anchorEl) || {}) : {};
         const saved = await api.quickSaveFromContext({
           text: res.text || clean,
           translation: res.translation || '',
@@ -218,6 +219,12 @@ export function attachInteractiveText(rootEl, opts = {}) {
           chapter_index: curProg.chapter_index || 0,
           page_index: curProg.page_index || 0,
           scroll_pct: curProg.scroll_pct || 0,
+          source_type: srcMeta.source_type || '',
+          source_video_id: srcMeta.source_video_id || '',
+          source_start_sec: srcMeta.source_start_sec,
+          source_end_sec: srcMeta.source_end_sec,
+          source_title: srcMeta.source_title || '',
+          context_uk: srcMeta.context_uk || '',
         });
         sfx.correct(2);
         saveBtn.className = 'btn btn-emerald btn-sm';
@@ -242,7 +249,7 @@ export function attachInteractiveText(rootEl, opts = {}) {
     });
   }
 
-  async function openLookupPopover(selectedText, contextSentence, anchorRect) {
+  async function openLookupPopover(selectedText, contextSentence, anchorRect, anchorEl = null) {
     const clean = String(selectedText || '').replace(/\s+/g, ' ').trim();
     if (!clean || !/[A-Za-z]/.test(clean) || clean.length > 110) return;
 
@@ -271,7 +278,7 @@ export function attachInteractiveText(rootEl, opts = {}) {
     const lowKey = clean.toLowerCase();
     const cached = clientLookupCache.get(lowKey);
     if (cached && cached.translation) {
-      renderPopoverContent(pop, clean, cached, contextSentence, anchorRect);
+      renderPopoverContent(pop, clean, cached, contextSentence, anchorRect, anchorEl);
       // If cached entry came from batch prefetch (no IPA/def yet), silently upgrade in background!
       if (!cached.phonetic && !cached.definition_en && !cached.is_phrase && cached.source === 'prefetch_gt') {
         const prog = opts.getProgress ? opts.getProgress() : {};
@@ -286,7 +293,7 @@ export function attachInteractiveText(rootEl, opts = {}) {
           if (fresh && fresh.translation) {
             clientLookupCache.set(lowKey, fresh);
             if (activePopoverEl === pop && !pop.querySelector('#rp-save')?.textContent?.includes('Додано')) {
-              renderPopoverContent(pop, clean, fresh, contextSentence, anchorRect);
+              renderPopoverContent(pop, clean, fresh, contextSentence, anchorRect, anchorEl);
             }
           }
         }).catch(() => {});
@@ -323,7 +330,7 @@ export function attachInteractiveText(rootEl, opts = {}) {
         clientLookupCache.set(lowKey, res);
       }
       if (!activePopoverEl || activePopoverEl !== pop) return;
-      renderPopoverContent(pop, clean, res, contextSentence, anchorRect);
+      renderPopoverContent(pop, clean, res, contextSentence, anchorRect, anchorEl);
     } catch (err) {
       if (activePopoverEl === pop) {
         pop.innerHTML = `
@@ -352,7 +359,7 @@ export function attachInteractiveText(rootEl, opts = {}) {
         if (rect && rect.width > 0) {
           const block = e.target.closest('[data-itxt-block]') || rootEl;
           const ctx = extractContextSentence(block.textContent || '', selStr);
-          openLookupPopover(selStr, ctx, rect);
+          openLookupPopover(selStr, ctx, rect, block);
           return;
         }
       } catch {}
@@ -364,7 +371,7 @@ export function attachInteractiveText(rootEl, opts = {}) {
       const rect = tok.getBoundingClientRect();
       const block = tok.closest('[data-itxt-block]') || rootEl;
       const ctx = extractContextSentence(block.textContent || '', tok.dataset.word);
-      openLookupPopover(tok.dataset.word, ctx, rect);
+      openLookupPopover(tok.dataset.word, ctx, rect, tok);
     }
   });
 }

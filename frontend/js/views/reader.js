@@ -11,7 +11,9 @@
 import { api } from '../api.js';
 import { sfx, speakEnglish } from '../audio.js';
 import { attachInteractiveText, closeInteractivePopover, prefetchTextWords, renderInteractiveText } from '../interactive_text.js';
+import { openPreteachModal, renderCoverageBarHtml } from '../preteach_modal.js';
 import { esc } from '../utils.js';
+import { renderStoriesTab, stopStoryReadAloud } from './stories_tab.js';
 
 let readerKeyHandler = null;
 let readerLeaveHook = null;
@@ -26,6 +28,7 @@ function clearReaderKeyHandler() {
 export function cleanupReaderListeners() {
   closeInteractivePopover();
   clearReaderKeyHandler();
+  stopStoryReadAloud();
   if (readerLeaveHook) {
     const hook = readerLeaveHook;
     readerLeaveHook = null;
@@ -276,6 +279,9 @@ export async function renderReaderView(container, app, params = {}) {
           <span style="white-space:nowrap; font-weight:600;">Стор. ${pageIdx + 1} / ${pages.length}</span>
         </div>
 
+        <!-- i+1 Comprehension Coverage Radar Slot -->
+        <div id="rd-i1-slot"></div>
+
         <!-- Book Paper -->
         <article class="reader-paper ${paperClass} ${fontClass}" id="rd-paper" style="font-size:${prefs.fontSize}px;">
           <div class="reader-chapter-head">
@@ -312,6 +318,7 @@ export async function renderReaderView(container, app, params = {}) {
       category: `Книга: ${activeBook.title.slice(0, 28)}`,
       bookId: activeBook.id,
       getProgress: () => ({ chapter_index: chapterIdx, page_index: pageIdx, scroll_pct: computeOverallPct() }),
+      getSourceMeta: () => ({ source_type: 'book', source_title: activeBook.title }),
       getKnownWords: () => knownWords,
       onWordSaved: (_w, updatedMap) => {
         if (updatedMap) {
@@ -323,9 +330,57 @@ export async function renderReaderView(container, app, params = {}) {
               sp.classList.add(k.mastery_level >= 4 ? 'itok-mastered' : 'itok-known');
             }
           });
+          loadChapterRadar(true);
         }
       },
     });
+
+    // Load i+1 Comprehension Radar for the current chapter (non-blocking!)
+    async function loadChapterRadar(force = false) {
+      const slot = container.querySelector('#rd-i1-slot');
+      if (!slot || !activeBook) return;
+      const cacheKey = `${activeBook.id}:${chapterIdx}`;
+      if (!force && activeBook._i1Cache?.[cacheKey]) {
+        mountRadarSlot(slot, activeBook._i1Cache[cacheKey]);
+        return;
+      }
+      try {
+        const res = await api.analyzeCoverage({
+          book_id: activeBook.id,
+          chapter_index: chapterIdx,
+          translate_top: false,
+          top_n: 12,
+        });
+        activeBook._i1Cache = activeBook._i1Cache || {};
+        activeBook._i1Cache[cacheKey] = res;
+        if (container.querySelector('#rd-i1-slot') === slot) {
+          mountRadarSlot(slot, res);
+        }
+      } catch {}
+    }
+
+    function mountRadarSlot(slot, analysis) {
+      slot.innerHTML = renderCoverageBarHtml(analysis, 'rd-i1');
+      slot.querySelector('#rd-i1-preteach-btn')?.addEventListener('click', () => {
+        sfx.click();
+        openPreteachModal({
+          title: `${activeBook.title} · Розділ ${chapterIdx + 1}`,
+          analysisPayload: { book_id: activeBook.id, chapter_index: chapterIdx },
+          category: `Книга: ${activeBook.title.slice(0, 28)}`,
+          bookId: activeBook.id,
+          getProgress: () => ({ chapter_index: chapterIdx, page_index: pageIdx, scroll_pct: computeOverallPct() }),
+          sourceType: 'book',
+          sourceTitle: activeBook.title,
+          app,
+          onChanged: (updatedMap) => {
+            if (updatedMap) knownWords = updatedMap;
+            loadChapterRadar(true);
+          },
+        });
+      });
+    }
+
+    loadChapterRadar(false);
 
     // Silently prefetch translations for all unknown words on this page -> 0 ms on click!
     prefetchTextWords(currentParagraphs.join(' '), knownWords);
@@ -445,8 +500,9 @@ export async function renderReaderView(container, app, params = {}) {
         </div>
         <div class="segmented">
           <button class="seg-btn ${activeTab === 'library' ? 'active' : ''}" data-rtab="library">📚 Моя бібліотека (${books.length})</button>
+          <button class="seg-btn ${activeTab === 'stories' ? 'active' : ''}" data-rtab="stories">✨ Історія з моїх слів</button>
           <button class="seg-btn ${activeTab === 'gutendex' ? 'active' : ''}" data-rtab="gutendex">🌍 Каталог Gutendex</button>
-          <button class="seg-btn ${activeTab === 'import' ? 'active' : ''}" data-rtab="import">➕ Додати книгу / текст</button>
+          <button class="seg-btn ${activeTab === 'import' ? 'active' : ''}" data-rtab="import">➕ Додати книгу</button>
         </div>
       </div>
 
@@ -463,6 +519,7 @@ export async function renderReaderView(container, app, params = {}) {
 
     const slot = container.querySelector('#reader-tab-slot');
     if (activeTab === 'library') renderLibraryTab(slot);
+    else if (activeTab === 'stories') renderStoriesTab(slot, app, { onSavedToLibrary: refreshLibrary });
     else if (activeTab === 'gutendex') renderGutendexTab(slot);
     else renderImportTab(slot);
   }

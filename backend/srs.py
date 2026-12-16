@@ -15,6 +15,7 @@ ALL_GAME_MODES = [
     "sentence_architect",
     "audio_radar",
     "spell_recall",
+    "voice_speak",
     "speed_match",
 ]
 
@@ -26,6 +27,7 @@ MODE_LABELS: dict[str, dict[str, str]] = {
     "sentence_architect": {"title": "Архітектор речення", "icon": "🏗️", "desc": "Побудуй англійське речення-приклад"},
     "audio_radar": {"title": "Аудіо-радар", "icon": "🎧", "desc": "Розпізнай слово або речення на слух"},
     "spell_recall": {"title": "Майстер правопису", "icon": "✍️", "desc": "Введи слово з пам'яті за контекстом"},
+    "voice_speak": {"title": "Скажи вголос", "icon": "🎙️", "desc": "Вимов англійське слово або фразу в мікрофон"},
     "speed_match": {"title": "Бос: Матриця пар", "icon": "⚔️", "desc": "З'єднай усі пари на швидкість!"},
 }
 
@@ -84,7 +86,7 @@ def compute_srs_update(
     if state == "review" and stability <= 0.0:
         stability = max(1.0, interval if interval > 0 else 1.0)
 
-    hard_mode = game_mode in ("spell_recall", "sentence_architect", "letter_forge", "cloze")
+    hard_mode = game_mode in ("spell_recall", "sentence_architect", "letter_forge", "cloze", "voice_speak")
     now = datetime.now(timezone.utc)
     same_day_h = max(1.0, min(12.0, float(same_day_hours or 4.0)))
     target_r = max(0.80, min(0.97, float(target_retention or 0.90)))
@@ -626,6 +628,19 @@ def build_unified_session(
             })
             return base
 
+        if mode == "voice_speak":
+            ex, ex_idx = next_example(w)
+            masked, exact_form = mask_word_in_sentence(ex["en"], w["word"], w.get("spelling_variants")) if ex else ("", w["word"])
+            base.update({
+                "masked_sentence": masked,
+                "sentence_uk": ex["uk"] if ex else "",
+                "expected": w["word"],
+                "accepted_answers": list({w["word"].lower(), exact_form.lower(), *[v.lower() for v in w.get("spelling_variants", [])]}),
+                "example": ex,
+                "example_index": ex_idx,
+            })
+            return base
+
         # spell_recall
         ex, ex_idx = next_example(w)
         masked, exact_form = mask_word_in_sentence(ex["en"], w["word"], w.get("spelling_variants")) if ex else ("", w["word"])
@@ -675,12 +690,12 @@ def build_unified_session(
     random.shuffle(w2_order)
     for w in w2_order:
         ml = int(w.get("mastery_level") or 0)
-        if ml <= 1:  # Day 0: Guided context + spelling assembly
-            prefs = ["cloze", "letter_forge", "audio_radar", "sentence_architect"]
-        elif ml <= 3:  # Days 1-4: Spelling + Sentence Architect!
-            prefs = ["letter_forge", "sentence_architect", "cloze", "spell_recall"]
+        if ml <= 1:  # Day 0: Guided context + spelling assembly + voice
+            prefs = ["cloze", "letter_forge", "voice_speak", "audio_radar", "sentence_architect"]
+        elif ml <= 3:  # Days 1-4: Spelling + Voice + Sentence Architect!
+            prefs = ["voice_speak", "letter_forge", "sentence_architect", "cloze", "spell_recall"]
         else:  # Days 8+: Pure Active Production!
-            prefs = ["spell_recall", "sentence_architect", "cloze", "letter_forge"]
+            prefs = ["spell_recall", "voice_speak", "sentence_architect", "cloze", "letter_forge"]
         prefs = prefs[rotate_offset % len(prefs) :] + prefs[: rotate_offset % len(prefs)]
         rotate_offset += 1
         avail = [m for m in prefs if m in non_boss_modes and m not in word_used_modes[w["id"]] and m != last_mode]

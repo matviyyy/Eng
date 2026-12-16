@@ -105,5 +105,6 @@ export const GAME_MODE_NAMES = {
   sentence_architect: { icon: '🏗️', title: 'Архітектор речення' },
   audio_radar: { icon: '🎧', title: 'Аудіо-радар' },
   spell_recall: { icon: '✍️', title: 'Майстер правопису' },
+  voice_speak: { icon: '🎙️', title: 'Скажи вголос' },
   speed_match: { icon: '⚔️', title: 'Матриця пар (Бос)' },
 };

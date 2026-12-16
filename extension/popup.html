@@ -2,11 +2,11 @@
 <html lang="uk">
 <head>
   <meta charset="UTF-8" />
-  <title>LexiQuest Cinema</title>
+  <title>LexiQuest Everywhere</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      width: 340px;
+      width: 356px;
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif;
       background: #0f1320;
       color: #eef1f7;
@@ -17,36 +17,74 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 12px;
-      padding-bottom: 10px;
+      margin-bottom: 11px;
+      padding-bottom: 9px;
       border-bottom: 1px solid #242b3d;
     }
     .brand { font-weight: 800; font-size: 15px; display: flex; align-items: center; gap: 7px; }
     .dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; display: inline-block; }
     .dot.ok { background: #10b981; box-shadow: 0 0 8px #10b981; }
     .dot.err { background: #f43f5e; }
-    .status-box {
-      padding: 9px 11px;
+    .card {
+      padding: 10px 11px;
       border-radius: 10px;
       background: #171c2c;
       border: 1px solid #262e45;
-      margin-bottom: 12px;
-      font-size: 12px;
-      line-height: 1.45;
-      color: #b4bed4;
+      margin-bottom: 10px;
+    }
+    .card-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #94a3b8;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      cursor: pointer;
+    }
+    .toggle-row input[type="checkbox"] {
+      width: 17px;
+      height: 17px;
+      accent-color: #10b981;
+      cursor: pointer;
+    }
+    label.lbl {
+      display: block;
+      font-size: 11.5px;
+      color: #9aa6c1;
+      margin-bottom: 4px;
+    }
+    select, input[type="text"] {
+      width: 100%;
+      background: #101524;
+      border: 1px solid #2a334d;
+      border-radius: 8px;
+      padding: 6px 9px;
+      color: #fff;
+      font-size: 12.5px;
+      margin-bottom: 8px;
     }
     .btn {
       width: 100%;
-      padding: 9px 12px;
+      padding: 8px 11px;
       border-radius: 9px;
       border: 0;
       font-weight: 700;
-      font-size: 13px;
+      font-size: 12.5px;
       cursor: pointer;
       background: #6c5ce7;
       color: #fff;
       transition: background 0.15s ease;
-      margin-bottom: 8px;
+      margin-bottom: 7px;
     }
     .btn:hover { background: #5a4bd4; }
     .btn-sec {
@@ -55,63 +93,104 @@
       border: 1px solid #2e3752;
     }
     .btn-sec:hover { background: #273049; }
-    .tips {
-      margin-top: 8px;
-      padding: 10px 11px;
+    .btn-danger {
+      background: rgba(244, 63, 94, 0.16);
+      color: #fda4af;
+      border: 1px solid rgba(244, 63, 94, 0.35);
+    }
+    .btn-ok {
+      background: rgba(16, 185, 129, 0.18);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+    }
+    .offline-warn {
+      display: none;
+      padding: 9px 11px;
       border-radius: 10px;
+      background: rgba(244, 63, 94, 0.12);
+      border: 1px solid rgba(244, 63, 94, 0.35);
+      color: #fecdd3;
+      font-size: 12px;
+      line-height: 1.45;
+      margin-bottom: 10px;
+    }
+    .tips {
+      padding: 9px 10px;
+      border-radius: 9px;
       background: #141927;
       border: 1px solid #21283c;
-      font-size: 11.5px;
+      font-size: 11px;
       color: #9aa6c1;
-      line-height: 1.55;
+      line-height: 1.5;
+      margin-bottom: 8px;
     }
     kbd {
       background: #232b42;
       color: #fff;
       padding: 1px 5px;
       border-radius: 4px;
-      font-size: 10.5px;
+      font-size: 10px;
       font-weight: 700;
     }
-    .row { display: flex; gap: 6px; margin-top: 8px; }
-    input {
-      flex: 1;
-      background: #171c2c;
-      border: 1px solid #2a334d;
-      border-radius: 8px;
-      padding: 6px 9px;
-      color: #fff;
-      font-size: 12px;
-    }
+    .row { display: flex; gap: 6px; align-items: center; }
+    .row input { margin-bottom: 0; flex: 1; }
   </style>
 </head>
 <body>
   <div class="hdr">
-    <div class="brand">🎬 LexiQuest Cinema</div>
+    <div class="brand">🚀 LexiQuest Everywhere</div>
     <div style="display:flex; align-items:center; gap:6px; font-size:11.5px; color:#9aa6c1;">
       <span class="dot" id="st-dot"></span>
       <span id="st-text">Перевірка...</span>
     </div>
   </div>
 
-  <div class="status-box" id="status-box">
-    Відкрий будь-який фільм на <strong>Kinogo</strong> (або іншому сайті з відео), натисни кнопку нижче або кнопку <strong>🎬 LQ</strong> прямо у правому верхньому куті плеєра!
+  <div class="offline-warn" id="offline-warn">
+    ⚠️ <strong>LexiQuest не запущено.</strong> Запусти <code>LexiQuest.vbs</code>, щоб працювали переклад на сайтах, субтитри та збереження слів!
   </div>
 
-  <button class="btn" id="btn-open-panel">🎬 Відкрити панель субтитрів на відео</button>
-  <button class="btn btn-sec" id="btn-open-app">🚀 Відкрити LexiQuest</button>
+  <!-- Profile Picker -->
+  <div class="card" id="profile-card" style="display:none;">
+    <label class="lbl" for="sel-profile">💑 Зберігати слова в профіль:</label>
+    <select id="sel-profile" style="margin-bottom:0;"></select>
+  </div>
+
+  <!-- Web Translator (All Websites) -->
+  <div class="card">
+    <div class="card-title">
+      <span>🌐 Переклад на всіх сайтах</span>
+      <span style="color:#6ee7b7; font-size:10.5px;">v2.0</span>
+    </div>
+
+    <label class="toggle-row">
+      <span>Увімкнути переклад на веб-сторінках</span>
+      <input type="checkbox" id="chk-web-enabled" checked />
+    </label>
+
+    <label class="lbl" for="sel-trigger">Спосіб виклику перекладу (<code>Alt + клік</code> працює завжди):</label>
+    <select id="sel-trigger">
+      <option value="selection_btn">✨ Кнопка «LQ» біля виділеного тексту</option>
+      <option value="dblclick">🖱️ Подвійний клік по англійському слову</option>
+      <option value="alt_click">⌨️ Тільки Alt + клік по слову</option>
+    </select>
+
+    <button class="btn btn-sec" id="btn-toggle-domain" style="margin-bottom:0;">🚫 Вимкнути на цьому сайті</button>
+  </div>
+
+  <!-- Cinema / Video Subtitles -->
+  <div class="card">
+    <div class="card-title"><span>🎬 Фільми та серіали (Kinogo / Відео)</span></div>
+    <button class="btn" id="btn-open-panel">🎬 Відкрити панель субтитрів на відео</button>
+    <button class="btn btn-sec" id="btn-open-app" style="margin-bottom:0;">🚀 Відкрити програму LexiQuest</button>
+  </div>
 
   <div class="tips">
-    <div><strong>Гарячі клавіші поверх фільму:</strong></div>
-    <div><kbd>S</kbd> — відкрити / сховати поточну репліку («На слух»)</div>
-    <div><kbd>U</kbd> — показати український переклад репліки</div>
-    <div><kbd>A</kbd> / <kbd>R</kbd> / <kbd>D</kbd> — попер. / повторити / наст. фраза</div>
-    <div><kbd>Shift</kbd> + <kbd>←</kbd>/<kbd>→</kbd> — синхронізація субтитрів (±0.25с)</div>
-    <div style="margin-top:4px; color:#c7d2fe;">💡 Клік на будь-яке слово або виділення фрази ставить фільм на паузу, миттєво перекладає і зберігає слово у словник!</div>
+    <div><strong>Клавіші на відео:</strong> <kbd>S</kbd> На слух · <kbd>U</kbd> Переклад · <kbd>A</kbd>/<kbd>R</kbd>/<kbd>D</kbd> Фрази · <kbd>Shift</kbd>+<kbd>←/→</kbd> Синхронізація</div>
+    <div style="margin-top:3px; color:#c7d2fe;">💡 На будь-якому сайті виділи слово/фразу (або <kbd>Alt</kbd>+клік) → миттєвий переклад, озвучка та збереження з цитатою!</div>
   </div>
 
   <div class="row">
-    <input id="api-base" value="http://127.0.0.1:8795" title="Адреса локального LexiQuest" />
+    <input type="text" id="api-base" value="http://127.0.0.1:8795" title="Адреса локального LexiQuest" />
     <button class="btn btn-sec" id="btn-save-url" style="width:auto; margin:0; padding:6px 10px; font-size:12px;">OK</button>
   </div>
 

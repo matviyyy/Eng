@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from backend.ai_service import AIService
 from backend.cinema_service import CinemaService, parse_srt_vtt_cues
 from backend.database import Database
 from backend.dictionary_service import DictionaryService
@@ -25,13 +26,22 @@ from backend.discovery_service import DiscoveryService
 from backend.grammar_data import GRAMMAR_TOPICS, GRAMMAR_TOPICS_BY_ID
 from backend.grammar_engine import generate_exercises, normalize_grammar_answer
 from backend.grammar_service import GrammarService
+from backend.lexicon_depth import LexiconDepthService
+from backend.phonetics_data import MINIMAL_PAIR_GROUPS, MINIMAL_PAIR_GROUPS_BY_ID
+from backend.placement_service import PlacementService
+from backend.qr_svg import generate_qr_svg
 from backend.reader_service import parse_plain_text, parse_uploaded_file
+from backend.roleplay_service import RoleplayService
 from backend.srs import build_unified_session, compute_srs_update
+from backend.story_service import StoryService
+from backend.text_analyzer import analyze_text_coverage, lemmatize_en
+from backend.tts_service import TTSService
 from backend.updater import UpdateManager
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("application/manifest+json", ".webmanifest")
 
 
 def get_lan_ip() -> str:
@@ -50,10 +60,17 @@ class AppContext:
         self.app_root = Path(app_root).resolve()
         self.frontend_dir = self.app_root / "frontend"
         self.db = Database(db_path or (self.app_root / "data" / "lexiquest.db"))
+        self.ai = AIService(self.db)
+        cache_root = (Path(db_path).parent if db_path else (self.app_root / "data")) / "tts_cache"
+        self.tts = TTSService(self.db, cache_root)
         self.dictionary = DictionaryService(self.db)
         self.discovery = DiscoveryService(self.db, self.dictionary)
         self.cinema = CinemaService(self.db, self.dictionary)
-        self.grammar = GrammarService(self.db)
+        self.grammar = GrammarService(self.db, self.ai)
+        self.depth = LexiconDepthService(self.db, self.ai)
+        self.placement = PlacementService(self.db)
+        self.stories = StoryService(self.db, self.ai)
+        self.roleplay = RoleplayService(self.db, self.ai)
         self.updater = UpdateManager(self.app_root, self.db)
         self.port = port
         self.host = host
@@ -101,6 +118,24 @@ def make_handler(ctx: AppContext):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_bytes(
+            self,
+            data: bytes,
+            ctype: str,
+            status: int = 200,
+            cache_control: str = "public, max-age=86400",
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
 
         def _send_file(self, path: Path) -> None:
             if not path.exists() or not path.is_file():
@@ -195,6 +230,11 @@ def make_handler(ctx: AppContext):
                 app_cfg = ctx.db.get_app_settings()
                 lan_ip = get_lan_ip()
                 lan_on = app_cfg.get("lan_access_enabled", "false") == "true"
+                lan_url = f"http://{lan_ip}:{ctx.port}"
+                try:
+                    lan_qr = generate_qr_svg(lan_url, module_px=5, border=3)
+                except Exception:
+                    lan_qr = ""
                 self._send_json({
                     "active_profile_id": pid,
                     "profile": ctx.db.get_profile(pid),
@@ -207,10 +247,14 @@ def make_handler(ctx: AppContext):
                     "video_config": {
                         "vocaflare_configured": bool((app_cfg.get("vocaflare_api_key") or "").strip()),
                     },
-                    "ai_config": ctx.grammar.get_ai_config(),
+                    "ai_config": ctx.ai.get_config(),
+                    "tts_config": ctx.tts.get_tts_status(),
+                    "radar": ctx.placement.build_weak_spot_radar(pid),
+                    "preferred_browser": app_cfg.get("preferred_browser", "auto"),
                     "network": {
                         "local_url": f"http://127.0.0.1:{ctx.port}",
-                        "lan_url": f"http://{lan_ip}:{ctx.port}",
+                        "lan_url": lan_url,
+                        "lan_qr_svg": lan_qr,
                         "lan_enabled": lan_on,
                         "bound_host": ctx.host,
                     },
@@ -388,6 +432,162 @@ def make_handler(ctx: AppContext):
                     self._send_json({"error": str(ve)}, 400)
                 return
 
+            # ---- Neural TTS, Human Audio Cache & QR GET ----
+
+            if path == "/api/tts/status":
+                self._send_json(ctx.tts.get_tts_status())
+                return
+
+            if path == "/api/tts/gemini":
+                txt = query.get("text", [""])[0]
+                voice = query.get("voice", [""])[0]
+                accent = query.get("accent", ["en-US"])[0]
+                slow = query.get("slow", ["0"])[0] in ("1", "true", "yes")
+                try:
+                    audio_bytes, ctype, src = ctx.tts.synthesize_gemini(
+                        txt, voice=voice, accent=accent, slow=slow
+                    )
+                    self._send_bytes(
+                        audio_bytes,
+                        ctype,
+                        extra_headers={"X-TTS-Source": src},
+                    )
+                except PermissionError as pe:
+                    self._send_json({"error": str(pe)}, 400)
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 502)
+                return
+
+            if path == "/api/tts/proxy":
+                audio_url = query.get("url", [""])[0]
+                try:
+                    audio_bytes, ctype, src = ctx.tts.fetch_cached_dictionary_audio(audio_url)
+                    self._send_bytes(
+                        audio_bytes,
+                        ctype,
+                        extra_headers={"X-TTS-Source": src},
+                    )
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 502)
+                return
+
+            if path == "/api/qr":
+                txt = (query.get("text", [""])[0] or "").strip()
+                if not txt:
+                    self._send_json({"error": "text required"}, 400)
+                    return
+                try:
+                    svg = generate_qr_svg(txt, module_px=5, border=3)
+                    self._send_bytes(svg.encode("utf-8"), "image/svg+xml; charset=utf-8")
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400)
+                return
+
+            # ---- Phonetics / Minimal Pairs GET ----
+
+            if path == "/api/phonetics/groups":
+                pmap = ctx.db.get_phonetics_progress_map(pid)
+                enriched = []
+                tot_ear_d = tot_ear_c = tot_spk_d = tot_spk_c = mastered_cnt = 0
+                for g in MINIMAL_PAIR_GROUPS:
+                    pr = pmap.get(g["id"], {
+                        "ear_done": 0, "ear_correct": 0, "ear_accuracy_pct": 0,
+                        "speak_done": 0, "speak_correct": 0, "speak_accuracy_pct": 0,
+                        "total_done": 0, "total_correct": 0, "accuracy_pct": 0,
+                    })
+                    tot_ear_d += pr["ear_done"]
+                    tot_ear_c += pr["ear_correct"]
+                    tot_spk_d += pr["speak_done"]
+                    tot_spk_c += pr["speak_correct"]
+                    if pr["total_done"] >= 8 and pr["accuracy_pct"] >= 80:
+                        mastered_cnt += 1
+                    enriched.append({**g, "progress": pr})
+                self._send_json({
+                    "groups": enriched,
+                    "summary": {
+                        "total_groups": len(MINIMAL_PAIR_GROUPS),
+                        "total_pairs": sum(len(g["pairs"]) for g in MINIMAL_PAIR_GROUPS),
+                        "mastered_groups": mastered_cnt,
+                        "ear_done": tot_ear_d,
+                        "ear_accuracy_pct": round((tot_ear_c / tot_ear_d) * 100) if tot_ear_d > 0 else 0,
+                        "speak_done": tot_spk_d,
+                        "speak_accuracy_pct": round((tot_spk_c / tot_spk_d) * 100) if tot_spk_d > 0 else 0,
+                    },
+                })
+                return
+
+            # ---- Language Depth (Collocations, Phrasal Verbs, False Friends, Word Families) & CEFR Placement GET ----
+
+            if path == "/api/depth/hub":
+                self._send_json(ctx.depth.get_depth_hub(pid))
+                return
+
+            if path == "/api/depth/quiz":
+                kind = query.get("kind", ["mixed"])[0]
+                cnt = int(query.get("count", ["8"])[0] or "8")
+                self._send_json(ctx.depth.generate_depth_quiz(kind=kind, count=cnt))
+                return
+
+            if path == "/api/depth/word-family":
+                w = query.get("word", [""])[0]
+                use_ai = query.get("use_ai", ["0"])[0] in ("1", "true")
+                res = ctx.depth.get_word_family_and_nuances(w, use_ai=use_ai)
+                self._send_json(res, 400 if res.get("error") else 200)
+                return
+
+            if path == "/api/placement":
+                self._send_json({
+                    "questions": ctx.placement.get_test_questions(),
+                    "latest": ctx.db.get_latest_placement_result(pid),
+                    "history": ctx.db.list_placement_results(pid, limit=8),
+                })
+                return
+
+            if path == "/api/radar":
+                self._send_json(ctx.placement.build_weak_spot_radar(pid))
+                return
+
+            # ---- Personalized Stories & AI Roleplay Studio GET ----
+
+            if path == "/api/stories":
+                self._send_json({
+                    **ctx.stories.get_options(pid),
+                    "known_words": ctx.db.get_known_words_map(pid),
+                })
+                return
+
+            if path.startswith("/api/stories/"):
+                id_str = path.split("/")[-1]
+                if not id_str.isdigit():
+                    self._send_json({"error": "Invalid story id"}, 400)
+                    return
+                st_obj = ctx.db.get_generated_story(int(id_str), pid)
+                if not st_obj:
+                    self._send_json({"error": "Story not found"}, 404)
+                    return
+                self._send_json({"story": st_obj, "known_words": ctx.db.get_known_words_map(pid)})
+                return
+
+            if path == "/api/roleplay":
+                self._send_json(ctx.roleplay.get_hub_data(pid))
+                return
+
+            if path.startswith("/api/roleplay/"):
+                id_str = path.split("/")[-1]
+                if not id_str.isdigit():
+                    self._send_json({"error": "Invalid roleplay id"}, 400)
+                    return
+                sess = ctx.db.get_roleplay_session(int(id_str), pid)
+                if not sess:
+                    self._send_json({"error": "Session not found"}, 404)
+                    return
+                self._send_json({"session": sess, "ai_config": ctx.ai.get_config()})
+                return
+
             # ---- Grammar Academy GET ----
 
             if path == "/api/grammar/active":
@@ -454,6 +654,112 @@ def make_handler(ctx: AppContext):
                     "known_words": ctx.db.get_known_words_map(pid),
                     "active_grammar": ctx.db.get_active_grammar(pid),
                 })
+                return
+
+            if path == "/api/placement/submit":
+                answers = body.get("answers") if isinstance(body.get("answers"), dict) else {}
+                res = ctx.placement.submit_placement(pid, answers)
+                self._send_json(res, 201)
+                return
+
+            if path == "/api/depth/quiz/complete":
+                correct = max(0, int(body.get("correct", 0) or 0))
+                total = max(1, int(body.get("total", 1) or 1))
+                xp = correct * 8 + (15 if total >= 5 and (correct / total) >= 0.8 else 0)
+                prof = ctx.db.award_discovery_xp(pid, xp)
+                self._send_json({"xp_earned": xp, "profile": prof})
+                return
+
+            # ---- Personalized Stories & AI Roleplay Studio POST ----
+
+            if path == "/api/stories/generate":
+                res = ctx.stories.generate_story(
+                    pid,
+                    genre=str(body.get("genre") or "detective"),
+                    length_mode=str(body.get("length_mode") or "medium"),
+                    cefr=str(body.get("cefr") or "B1"),
+                    word_pool=str(body.get("word_pool") or "smart"),
+                    category=str(body.get("category") or ""),
+                    word_count=int(body["word_count"]) if body.get("word_count") else None,
+                    custom_topic=str(body.get("custom_topic") or ""),
+                )
+                self._send_json(res, 400 if res.get("error") else 201)
+                return
+
+            if path.startswith("/api/stories/") and path.endswith("/save-to-library"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[2].isdigit():
+                    res = ctx.stories.save_story_to_library(int(parts[2]), pid)
+                    self._send_json(res, 404 if res.get("error") else 200)
+                    return
+                self._send_json({"error": "Invalid story id"}, 400)
+                return
+
+            if path == "/api/roleplay/start":
+                res = ctx.roleplay.start_session(
+                    pid,
+                    scenario_id=str(body.get("scenario_id") or "coffee_shop"),
+                    cefr=str(body.get("cefr") or "B1"),
+                    card_count=int(body.get("card_count", 10) or 10),
+                    selection_mode=str(body.get("selection_mode") or "thematic"),
+                    custom_title=str(body.get("custom_title") or ""),
+                    custom_ai_role=str(body.get("custom_ai_role") or ""),
+                    custom_situation=str(body.get("custom_situation") or ""),
+                )
+                self._send_json(res, 201)
+                return
+
+            if path.startswith("/api/roleplay/") and path.endswith("/message"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[2].isdigit():
+                    res = ctx.roleplay.send_turn(int(parts[2]), pid, str(body.get("text") or ""))
+                    self._send_json(res, 400 if res.get("error") else 200)
+                    return
+                self._send_json({"error": "Invalid roleplay id"}, 400)
+                return
+
+            if path.startswith("/api/roleplay/") and path.endswith("/finish"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[2].isdigit():
+                    sess = ctx.db.get_roleplay_session(int(parts[2]), pid)
+                    if not sess:
+                        self._send_json({"error": "Session not found"}, 404)
+                        return
+                    upd, prof = ctx.db.update_roleplay_session(
+                        int(parts[2]),
+                        pid,
+                        messages=sess["messages"],
+                        used_word_ids=sess["used_word_ids"],
+                        xp_delta=0,
+                        status="completed",
+                    )
+                    self._send_json({"session": upd, "profile": prof})
+                    return
+                self._send_json({"error": "Invalid roleplay id"}, 400)
+                return
+
+            if path == "/api/phonetics/complete":
+                gid = str(body.get("group_id") or "").strip()
+                if gid != "mixed" and gid not in MINIMAL_PAIR_GROUPS_BY_ID:
+                    self._send_json({"error": "Невідома група звуків"}, 400)
+                    return
+                res = ctx.db.record_phonetics_session(
+                    profile_id=pid,
+                    group_id=gid,
+                    mode=str(body.get("mode") or "ear"),
+                    correct=int(body.get("correct", 0) or 0),
+                    total=int(body.get("total", 1) or 1),
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/tts/cache/clear":
+                removed = ctx.tts.clear_cache()
+                self._send_json({"removed": removed, "cache": ctx.tts.get_cache_stats()})
+                return
+
+            if path == "/api/ai/test":
+                self._send_json(ctx.ai.test_connection())
                 return
 
             self._send_json({"error": "Endpoint not found"}, 404)
@@ -844,6 +1150,16 @@ def make_handler(ctx: AppContext):
                 return
 
             if path == "/api/reader/quick-save":
+                src_meta = {
+                    "source_type": str(body.get("source_type") or "").strip(),
+                    "source_video_id": str(body.get("source_video_id") or "").strip(),
+                    "source_start_sec": body.get("source_start_sec"),
+                    "source_end_sec": body.get("source_end_sec"),
+                    "source_title": str(body.get("source_title") or "").strip(),
+                    "context_uk": str(body.get("context_uk") or "").strip(),
+                }
+                if not any(v not in ("", None) for v in src_meta.values()):
+                    src_meta = None
                 try:
                     res = ctx.discovery.quick_save_from_context(
                         profile_id=pid,
@@ -851,6 +1167,7 @@ def make_handler(ctx: AppContext):
                         translation=str(body.get("translation") or ""),
                         context_sentence=str(body.get("context_sentence") or ""),
                         category=str(body.get("category") or "Читалка"),
+                        source_meta=src_meta,
                     )
                 except ValueError as ve:
                     self._send_json({"error": str(ve)}, 400)
@@ -868,6 +1185,70 @@ def make_handler(ctx: AppContext):
                     **res,
                     "known_words": ctx.db.get_known_words_map(pid),
                 }, 201 if res.get("created") else 200)
+                return
+
+            if path == "/api/analyzer/coverage":
+                blocks = body.get("text_blocks")
+                vid_rec = None
+                if not isinstance(blocks, list):
+                    blocks = []
+                    if body.get("book_id") and str(body["book_id"]).isdigit():
+                        bk = ctx.db.get_book(int(body["book_id"]), pid)
+                        if bk and bk.get("chapters"):
+                            ch_idx = max(0, min(len(bk["chapters"]) - 1, int(body.get("chapter_index", 0) or 0)))
+                            blocks = bk["chapters"][ch_idx].get("paragraphs") or []
+                    elif body.get("video_id"):
+                        vid_rec = ctx.db.get_youtube_video(str(body["video_id"]).strip(), pid)
+                        if vid_rec:
+                            blocks = [str(c.get("text") or "") for c in (vid_rec.get("cues") or [])]
+                    elif body.get("text"):
+                        blocks = [str(body["text"])]
+
+                known_map = ctx.db.get_known_words_map(pid)
+                known_lemmas = ctx.db.get_user_known_lemmas(pid)
+                top_n = max(5, min(25, int(body.get("top_n", 15) or 15)))
+                analysis = analyze_text_coverage(blocks, known_map, known_lemmas, top_n=top_n)
+
+                # Attach exact YouTube cue timestamps to each top_unknown item when analyzing a video!
+                if vid_rec and analysis["top_unknown"]:
+                    cues_list = vid_rec.get("cues") or []
+                    vid_id_str = str(vid_rec.get("video_id") or "")
+                    for item in analysis["top_unknown"]:
+                        surf_l = (item.get("surface") or item.get("word") or "").lower()
+                        lem_l = (item.get("lemma") or "").lower()
+                        for cue in cues_list:
+                            ct = str(cue.get("text") or "")
+                            ctl = ct.lower()
+                            if (surf_l and surf_l in ctl) or (lem_l and lem_l in ctl):
+                                s0 = max(0.0, float(cue.get("start") or 0.0) - 0.4)
+                                s1 = max(s0 + 2.5, float(cue.get("end") or (s0 + 4.0)) + 0.6)
+                                item["source_type"] = "youtube"
+                                item["source_video_id"] = vid_id_str
+                                item["source_start_sec"] = round(s0, 2)
+                                item["source_end_sec"] = round(s1, 2)
+                                if not item.get("context_sentence"):
+                                    item["context_sentence"] = ct
+                                break
+
+                if body.get("translate_top") and analysis["top_unknown"]:
+                    words_to_tr = [item["word"] for item in analysis["top_unknown"]]
+                    pref = ctx.dictionary.prefetch_words(words_to_tr)
+                    for item in analysis["top_unknown"]:
+                        tr_info = pref.get(item["word"].lower()) or {}
+                        item["translation"] = tr_info.get("translation") or ""
+                        item["phonetic"] = tr_info.get("phonetic") or ""
+                        item["audio_url"] = tr_info.get("audio_url") or ""
+
+                self._send_json(analysis)
+                return
+
+            if path == "/api/analyzer/mark-known":
+                raw_list = body.get("lemmas") or []
+                if isinstance(raw_list, str):
+                    raw_list = [raw_list]
+                lemmas = [lemmatize_en(str(x)) for x in raw_list if str(x or "").strip()]
+                added = ctx.db.mark_lemmas_known(pid, lemmas)
+                self._send_json({"ok": True, "added": added, "lemmas": lemmas})
                 return
 
             if path == "/api/discover/trivia/complete":
@@ -1012,6 +1393,112 @@ def make_handler(ctx: AppContext):
                     self._send_json({"error": str(ve)}, 400)
                 return
 
+            if path == "/api/placement/submit":
+                answers = body.get("answers") if isinstance(body.get("answers"), dict) else {}
+                res = ctx.placement.submit_placement(pid, answers)
+                self._send_json(res, 201)
+                return
+
+            if path == "/api/depth/quiz/complete":
+                correct = max(0, int(body.get("correct", 0) or 0))
+                total = max(1, int(body.get("total", 1) or 1))
+                xp = correct * 8 + (15 if total >= 5 and (correct / total) >= 0.8 else 0)
+                prof = ctx.db.award_discovery_xp(pid, xp)
+                self._send_json({"xp_earned": xp, "profile": prof})
+                return
+
+            # ---- Personalized Stories & AI Roleplay Studio POST ----
+
+            if path == "/api/stories/generate":
+                res = ctx.stories.generate_story(
+                    pid,
+                    genre=str(body.get("genre") or "detective"),
+                    length_mode=str(body.get("length_mode") or "medium"),
+                    cefr=str(body.get("cefr") or "B1"),
+                    word_pool=str(body.get("word_pool") or "smart"),
+                    category=str(body.get("category") or ""),
+                    word_count=int(body["word_count"]) if body.get("word_count") else None,
+                    custom_topic=str(body.get("custom_topic") or ""),
+                )
+                self._send_json(res, 400 if res.get("error") else 201)
+                return
+
+            if path.startswith("/api/stories/") and path.endswith("/save-to-library"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[2].isdigit():
+                    res = ctx.stories.save_story_to_library(int(parts[2]), pid)
+                    self._send_json(res, 404 if res.get("error") else 200)
+                    return
+                self._send_json({"error": "Invalid story id"}, 400)
+                return
+
+            if path == "/api/roleplay/start":
+                res = ctx.roleplay.start_session(
+                    pid,
+                    scenario_id=str(body.get("scenario_id") or "coffee_shop"),
+                    cefr=str(body.get("cefr") or "B1"),
+                    card_count=int(body.get("card_count", 10) or 10),
+                    selection_mode=str(body.get("selection_mode") or "thematic"),
+                    custom_title=str(body.get("custom_title") or ""),
+                    custom_ai_role=str(body.get("custom_ai_role") or ""),
+                    custom_situation=str(body.get("custom_situation") or ""),
+                )
+                self._send_json(res, 201)
+                return
+
+            if path.startswith("/api/roleplay/") and path.endswith("/message"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[2].isdigit():
+                    res = ctx.roleplay.send_turn(int(parts[2]), pid, str(body.get("text") or ""))
+                    self._send_json(res, 400 if res.get("error") else 200)
+                    return
+                self._send_json({"error": "Invalid roleplay id"}, 400)
+                return
+
+            if path.startswith("/api/roleplay/") and path.endswith("/finish"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[2].isdigit():
+                    sess = ctx.db.get_roleplay_session(int(parts[2]), pid)
+                    if not sess:
+                        self._send_json({"error": "Session not found"}, 404)
+                        return
+                    upd, prof = ctx.db.update_roleplay_session(
+                        int(parts[2]),
+                        pid,
+                        messages=sess["messages"],
+                        used_word_ids=sess["used_word_ids"],
+                        xp_delta=0,
+                        status="completed",
+                    )
+                    self._send_json({"session": upd, "profile": prof})
+                    return
+                self._send_json({"error": "Invalid roleplay id"}, 400)
+                return
+
+            if path == "/api/phonetics/complete":
+                gid = str(body.get("group_id") or "").strip()
+                if gid != "mixed" and gid not in MINIMAL_PAIR_GROUPS_BY_ID:
+                    self._send_json({"error": "Невідома група звуків"}, 400)
+                    return
+                res = ctx.db.record_phonetics_session(
+                    profile_id=pid,
+                    group_id=gid,
+                    mode=str(body.get("mode") or "ear"),
+                    correct=int(body.get("correct", 0) or 0),
+                    total=int(body.get("total", 1) or 1),
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/tts/cache/clear":
+                removed = ctx.tts.clear_cache()
+                self._send_json({"removed": removed, "cache": ctx.tts.get_cache_stats()})
+                return
+
+            if path == "/api/ai/test":
+                self._send_json(ctx.ai.test_connection())
+                return
+
             self._send_json({"error": "Endpoint not found"}, 404)
 
         # ---------------- API PUT ----------------
@@ -1067,6 +1554,8 @@ def make_handler(ctx: AppContext):
                     ctx.db.set_app_setting("ai_provider", str(body["ai_provider"]))
                 if "ai_api_key" in body:
                     ctx.db.set_app_setting("ai_api_key", str(body["ai_api_key"] or "").strip())
+                if "preferred_browser" in body and body["preferred_browser"] in ("auto", "edge", "chrome"):
+                    ctx.db.set_app_setting("preferred_browser", str(body["preferred_browser"]))
                 app_cfg = ctx.db.get_app_settings()
                 self._send_json({
                     "ok": True,
@@ -1074,8 +1563,117 @@ def make_handler(ctx: AppContext):
                     "video_config": {
                         "vocaflare_configured": bool((app_cfg.get("vocaflare_api_key") or "").strip()),
                     },
-                    "ai_config": ctx.grammar.get_ai_config(),
+                    "ai_config": ctx.ai.get_config(),
+                    "tts_config": ctx.tts.get_tts_status(),
+                    "radar": ctx.placement.build_weak_spot_radar(pid),
+                    "preferred_browser": app_cfg.get("preferred_browser", "auto"),
                 })
+                return
+
+            if path == "/api/placement/submit":
+                answers = body.get("answers") if isinstance(body.get("answers"), dict) else {}
+                res = ctx.placement.submit_placement(pid, answers)
+                self._send_json(res, 201)
+                return
+
+            if path == "/api/depth/quiz/complete":
+                correct = max(0, int(body.get("correct", 0) or 0))
+                total = max(1, int(body.get("total", 1) or 1))
+                xp = correct * 8 + (15 if total >= 5 and (correct / total) >= 0.8 else 0)
+                prof = ctx.db.award_discovery_xp(pid, xp)
+                self._send_json({"xp_earned": xp, "profile": prof})
+                return
+
+            # ---- Personalized Stories & AI Roleplay Studio POST ----
+
+            if path == "/api/stories/generate":
+                res = ctx.stories.generate_story(
+                    pid,
+                    genre=str(body.get("genre") or "detective"),
+                    length_mode=str(body.get("length_mode") or "medium"),
+                    cefr=str(body.get("cefr") or "B1"),
+                    word_pool=str(body.get("word_pool") or "smart"),
+                    category=str(body.get("category") or ""),
+                    word_count=int(body["word_count"]) if body.get("word_count") else None,
+                    custom_topic=str(body.get("custom_topic") or ""),
+                )
+                self._send_json(res, 400 if res.get("error") else 201)
+                return
+
+            if path.startswith("/api/stories/") and path.endswith("/save-to-library"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[2].isdigit():
+                    res = ctx.stories.save_story_to_library(int(parts[2]), pid)
+                    self._send_json(res, 404 if res.get("error") else 200)
+                    return
+                self._send_json({"error": "Invalid story id"}, 400)
+                return
+
+            if path == "/api/roleplay/start":
+                res = ctx.roleplay.start_session(
+                    pid,
+                    scenario_id=str(body.get("scenario_id") or "coffee_shop"),
+                    cefr=str(body.get("cefr") or "B1"),
+                    card_count=int(body.get("card_count", 10) or 10),
+                    selection_mode=str(body.get("selection_mode") or "thematic"),
+                    custom_title=str(body.get("custom_title") or ""),
+                    custom_ai_role=str(body.get("custom_ai_role") or ""),
+                    custom_situation=str(body.get("custom_situation") or ""),
+                )
+                self._send_json(res, 201)
+                return
+
+            if path.startswith("/api/roleplay/") and path.endswith("/message"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[2].isdigit():
+                    res = ctx.roleplay.send_turn(int(parts[2]), pid, str(body.get("text") or ""))
+                    self._send_json(res, 400 if res.get("error") else 200)
+                    return
+                self._send_json({"error": "Invalid roleplay id"}, 400)
+                return
+
+            if path.startswith("/api/roleplay/") and path.endswith("/finish"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[2].isdigit():
+                    sess = ctx.db.get_roleplay_session(int(parts[2]), pid)
+                    if not sess:
+                        self._send_json({"error": "Session not found"}, 404)
+                        return
+                    upd, prof = ctx.db.update_roleplay_session(
+                        int(parts[2]),
+                        pid,
+                        messages=sess["messages"],
+                        used_word_ids=sess["used_word_ids"],
+                        xp_delta=0,
+                        status="completed",
+                    )
+                    self._send_json({"session": upd, "profile": prof})
+                    return
+                self._send_json({"error": "Invalid roleplay id"}, 400)
+                return
+
+            if path == "/api/phonetics/complete":
+                gid = str(body.get("group_id") or "").strip()
+                if gid != "mixed" and gid not in MINIMAL_PAIR_GROUPS_BY_ID:
+                    self._send_json({"error": "Невідома група звуків"}, 400)
+                    return
+                res = ctx.db.record_phonetics_session(
+                    profile_id=pid,
+                    group_id=gid,
+                    mode=str(body.get("mode") or "ear"),
+                    correct=int(body.get("correct", 0) or 0),
+                    total=int(body.get("total", 1) or 1),
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/tts/cache/clear":
+                removed = ctx.tts.clear_cache()
+                self._send_json({"removed": removed, "cache": ctx.tts.get_cache_stats()})
+                return
+
+            if path == "/api/ai/test":
+                self._send_json(ctx.ai.test_connection())
                 return
 
             self._send_json({"error": "Endpoint not found"}, 404)
@@ -1092,6 +1690,24 @@ def make_handler(ctx: AppContext):
             if path == "/api/grammar/active":
                 ctx.db.clear_active_grammar(pid)
                 self._send_json({"ok": True})
+                return
+
+            if path.startswith("/api/stories/"):
+                id_str = path.split("/")[-1]
+                if not id_str.isdigit():
+                    self._send_json({"error": "Invalid story id"}, 400)
+                    return
+                ok = ctx.db.delete_generated_story(int(id_str), pid)
+                self._send_json({"deleted": ok}, 200 if ok else 404)
+                return
+
+            if path.startswith("/api/roleplay/"):
+                id_str = path.split("/")[-1]
+                if not id_str.isdigit():
+                    self._send_json({"error": "Invalid roleplay id"}, 400)
+                    return
+                ok = ctx.db.delete_roleplay_session(int(id_str), pid)
+                self._send_json({"deleted": ok}, 200 if ok else 404)
                 return
 
             if path.startswith("/api/cinema/youtube/"):
@@ -1131,6 +1747,112 @@ def make_handler(ctx: AppContext):
                     self._send_json({"error": "Не можна видалити останній профіль"}, 400)
                     return
                 self._send_json({"deleted": True, "profiles": ctx.db.list_profiles()})
+                return
+
+            if path == "/api/placement/submit":
+                answers = body.get("answers") if isinstance(body.get("answers"), dict) else {}
+                res = ctx.placement.submit_placement(pid, answers)
+                self._send_json(res, 201)
+                return
+
+            if path == "/api/depth/quiz/complete":
+                correct = max(0, int(body.get("correct", 0) or 0))
+                total = max(1, int(body.get("total", 1) or 1))
+                xp = correct * 8 + (15 if total >= 5 and (correct / total) >= 0.8 else 0)
+                prof = ctx.db.award_discovery_xp(pid, xp)
+                self._send_json({"xp_earned": xp, "profile": prof})
+                return
+
+            # ---- Personalized Stories & AI Roleplay Studio POST ----
+
+            if path == "/api/stories/generate":
+                res = ctx.stories.generate_story(
+                    pid,
+                    genre=str(body.get("genre") or "detective"),
+                    length_mode=str(body.get("length_mode") or "medium"),
+                    cefr=str(body.get("cefr") or "B1"),
+                    word_pool=str(body.get("word_pool") or "smart"),
+                    category=str(body.get("category") or ""),
+                    word_count=int(body["word_count"]) if body.get("word_count") else None,
+                    custom_topic=str(body.get("custom_topic") or ""),
+                )
+                self._send_json(res, 400 if res.get("error") else 201)
+                return
+
+            if path.startswith("/api/stories/") and path.endswith("/save-to-library"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[2].isdigit():
+                    res = ctx.stories.save_story_to_library(int(parts[2]), pid)
+                    self._send_json(res, 404 if res.get("error") else 200)
+                    return
+                self._send_json({"error": "Invalid story id"}, 400)
+                return
+
+            if path == "/api/roleplay/start":
+                res = ctx.roleplay.start_session(
+                    pid,
+                    scenario_id=str(body.get("scenario_id") or "coffee_shop"),
+                    cefr=str(body.get("cefr") or "B1"),
+                    card_count=int(body.get("card_count", 10) or 10),
+                    selection_mode=str(body.get("selection_mode") or "thematic"),
+                    custom_title=str(body.get("custom_title") or ""),
+                    custom_ai_role=str(body.get("custom_ai_role") or ""),
+                    custom_situation=str(body.get("custom_situation") or ""),
+                )
+                self._send_json(res, 201)
+                return
+
+            if path.startswith("/api/roleplay/") and path.endswith("/message"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[2].isdigit():
+                    res = ctx.roleplay.send_turn(int(parts[2]), pid, str(body.get("text") or ""))
+                    self._send_json(res, 400 if res.get("error") else 200)
+                    return
+                self._send_json({"error": "Invalid roleplay id"}, 400)
+                return
+
+            if path.startswith("/api/roleplay/") and path.endswith("/finish"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4 and parts[2].isdigit():
+                    sess = ctx.db.get_roleplay_session(int(parts[2]), pid)
+                    if not sess:
+                        self._send_json({"error": "Session not found"}, 404)
+                        return
+                    upd, prof = ctx.db.update_roleplay_session(
+                        int(parts[2]),
+                        pid,
+                        messages=sess["messages"],
+                        used_word_ids=sess["used_word_ids"],
+                        xp_delta=0,
+                        status="completed",
+                    )
+                    self._send_json({"session": upd, "profile": prof})
+                    return
+                self._send_json({"error": "Invalid roleplay id"}, 400)
+                return
+
+            if path == "/api/phonetics/complete":
+                gid = str(body.get("group_id") or "").strip()
+                if gid != "mixed" and gid not in MINIMAL_PAIR_GROUPS_BY_ID:
+                    self._send_json({"error": "Невідома група звуків"}, 400)
+                    return
+                res = ctx.db.record_phonetics_session(
+                    profile_id=pid,
+                    group_id=gid,
+                    mode=str(body.get("mode") or "ear"),
+                    correct=int(body.get("correct", 0) or 0),
+                    total=int(body.get("total", 1) or 1),
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/tts/cache/clear":
+                removed = ctx.tts.clear_cache()
+                self._send_json({"removed": removed, "cache": ctx.tts.get_cache_stats()})
+                return
+
+            if path == "/api/ai/test":
+                self._send_json(ctx.ai.test_connection())
                 return
 
             self._send_json({"error": "Endpoint not found"}, 404)

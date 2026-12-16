@@ -166,4 +166,41 @@ export const api = {
   getActiveGrammar: () => request('/api/grammar/active'),
   saveActiveGrammar: (state) => request('/api/grammar/active', { method: 'PUT', body: state }),
   clearActiveGrammar: () => request('/api/grammar/active', { method: 'DELETE' }),
+
+  // Neural TTS, Audio Cache & AI Diagnostics
+  getTtsStatus: () => request('/api/tts/status'),
+  clearTtsCache: () => request('/api/tts/cache/clear', { method: 'POST', body: {} }),
+  testAiConnection: () => request('/api/ai/test', { method: 'POST', body: {} }),
+
+  // Phonetics / Minimal Pairs Studio
+  getPhoneticsGroups: () => request('/api/phonetics/groups'),
+  completePhoneticsSession: (payload) => request('/api/phonetics/complete', { method: 'POST', body: payload }),
+
+  // i+1 Coverage Radar & Known Lemmas
+  analyzeCoverage: (payload) => request('/api/analyzer/coverage', { method: 'POST', body: payload }),
+  markLemmasKnown: (lemmas) => request('/api/analyzer/mark-known', { method: 'POST', body: { lemmas } }),
+
+  // Personalized Long Stories ("Історія з твоїх слів")
+  listStories: () => request('/api/stories'),
+  getStory: (id) => request(`/api/stories/${id}`),
+  generateStory: (payload) => request('/api/stories/generate', { method: 'POST', body: payload }),
+  saveStoryToLibrary: (id) => request(`/api/stories/${id}/save-to-library`, { method: 'POST', body: {} }),
+  deleteStory: (id) => request(`/api/stories/${id}`, { method: 'DELETE' }),
+
+  // AI Roleplay Studio ("💬 AI Діалоги")
+  getRoleplayHub: () => request('/api/roleplay'),
+  getRoleplaySession: (id) => request(`/api/roleplay/${id}`),
+  startRoleplay: (payload) => request('/api/roleplay/start', { method: 'POST', body: payload }),
+  sendRoleplayMessage: (id, text) => request(`/api/roleplay/${id}/message`, { method: 'POST', body: { text } }),
+  finishRoleplay: (id) => request(`/api/roleplay/${id}/finish`, { method: 'POST', body: {} }),
+  deleteRoleplay: (id) => request(`/api/roleplay/${id}`, { method: 'DELETE' }),
+
+  // Language Depth (Collocations, Phrasal Verbs, False Friends, Word Families) & CEFR Placement
+  getDepthHub: () => request('/api/depth/hub'),
+  getDepthQuiz: (kind = 'mixed', count = 8) => request(`/api/depth/quiz?kind=${encodeURIComponent(kind)}&count=${count}`),
+  completeDepthQuiz: (correct, total) => request('/api/depth/quiz/complete', { method: 'POST', body: { correct, total } }),
+  getWordFamily: (word, useAi = false) => request(`/api/depth/word-family?word=${encodeURIComponent(word)}&use_ai=${useAi ? '1' : '0'}`),
+  getPlacement: () => request('/api/placement'),
+  submitPlacement: (answers) => request('/api/placement/submit', { method: 'POST', body: { answers } }),
+  getRadar: () => request('/api/radar'),
 };
