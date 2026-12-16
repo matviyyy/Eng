@@ -2,10 +2,11 @@
  * Reusable Interactive English Text Engine:
  * - Renders English text with clickable word tokens & subtle vocabulary mastery highlights.
  * - Supports BOTH:
- *     1) Clicking any single word -> instant floating translation card
+ *     1) Clicking any single word -> instant floating translation card (0-200 ms!)
  *     2) Drag-selecting ANY multi-word phrase / collocation -> instant phrase translation card
+ * - Client-side instant cache + silent page/scene batch prefetching so clicked words open in 0 ms!
  * - Automatically extracts the exact surrounding sentence for 1-click "Add to Vocabulary" (as Example #1!).
- * - Integrates instant TTS playback and Native Video Pronunciation modal!
+ * - Integrates instant TTS playback, Native Video Pronunciation modal, and Cinema auto-pause hooks!
  */
 
 import { api } from './api.js';
@@ -16,6 +17,42 @@ import { openVideoPronunciationModal } from './video_modal.js';
 let activePopoverEl = null;
 let outsideClickHandler = null;
 let escKeyHandler = null;
+let activeCloseCallback = null;
+
+// In-memory instant translation cache (word_lower -> lookup payload)
+const clientLookupCache = new Map();
+const prefetchedBatchSet = new Set();
+
+export function prefetchTextWords(text, knownWordsMap = {}) {
+  const src = String(text || '');
+  if (!src) return;
+  const matches = src.match(/[A-Za-z]+(?:['’-][A-Za-z]+)*/g) || [];
+  const candidates = [];
+  const seen = new Set();
+  for (const raw of matches) {
+    const low = raw.toLowerCase().replace(/^['’-]+|['’-]+$/g, '');
+    if (low.length < 3 || low.length > 28 || seen.has(low)) continue;
+    if (clientLookupCache.has(low) || prefetchedBatchSet.has(low)) continue;
+    seen.add(low);
+    // Prioritize words NOT yet mastered
+    const known = knownWordsMap?.[low];
+    if (known && known.mastery_level >= 4) continue;
+    candidates.push(low);
+    if (candidates.length >= 40) break;
+  }
+  if (!candidates.length) return;
+  candidates.forEach((w) => prefetchedBatchSet.add(w));
+  api.prefetchWords(candidates).then((res) => {
+    const map = res?.translations || {};
+    Object.entries(map).forEach(([k, val]) => {
+      if (val && val.translation && !clientLookupCache.has(k)) {
+        clientLookupCache.set(k, val);
+      }
+    });
+  }).catch(() => {
+    candidates.forEach((w) => prefetchedBatchSet.delete(w));
+  });
+}
 
 export function closeInteractivePopover() {
   if (activePopoverEl) {
@@ -29,6 +66,11 @@ export function closeInteractivePopover() {
   if (escKeyHandler) {
     document.removeEventListener('keydown', escKeyHandler);
     escKeyHandler = null;
+  }
+  if (activeCloseCallback) {
+    const cb = activeCloseCallback;
+    activeCloseCallback = null;
+    try { cb(); } catch {}
   }
 }
 
@@ -81,7 +123,6 @@ function positionPopover(pop, rect) {
   const vh = window.innerHeight;
   const pw = Math.min(360, vw - 24);
   pop.style.width = `${pw}px`;
-  // Measure height after mount
   const ph = pop.offsetHeight || 220;
   let left = rect.left + rect.width / 2 - pw / 2;
   left = Math.max(12, Math.min(vw - pw - 12, left));
@@ -98,37 +139,121 @@ function positionPopover(pop, rect) {
  *
  * opts:
  *   - app: LexiQuestApp instance
- *   - category: string (e.g. 'Читалка' | 'Вікторина' | 'Прислів\'я' | 'Факти')
+ *   - category: string (e.g. 'Читалка' | 'Кінотеатр' | 'Вікторина' | 'Прислів\'я')
  *   - bookId: optional number
  *   - getProgress: optional () => { chapter_index, page_index, scroll_pct }
+ *   - getKnownWords: optional () => knownWordsMap
  *   - onWordSaved: optional (word, knownWordsMap) => void
+ *   - onPopoverOpen: optional () => void
+ *   - onPopoverClose: optional () => void
  */
 export function attachInteractiveText(rootEl, opts = {}) {
   if (!rootEl) return;
+
+  function renderPopoverContent(pop, clean, res, contextSentence, anchorRect) {
+    const alts = (res.alt_translations || []).filter((a) => a && a !== res.translation).slice(0, 3);
+    const knownMap = opts.getKnownWords ? opts.getKnownWords() : null;
+    const isSaved = Boolean(res.in_vocabulary || (knownMap && knownMap[(res.text || clean).toLowerCase()]));
+
+    pop.innerHTML = `
+      <div class="reader-pop-top">
+        <div style="min-width:0;">
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <span style="font-weight:800; font-size:17px; color:var(--text);">${esc(res.text || clean)}</span>
+            ${res.cefr ? `<span class="chip chip-accent" style="padding:1px 7px; font-size:10.5px;">${esc(res.cefr)}</span>` : ''}
+            ${res.is_phrase ? `<span class="chip chip-sky" style="padding:1px 7px; font-size:10.5px;">Вираз</span>` : ''}
+          </div>
+          ${res.phonetic || (res.part_of_speech && res.part_of_speech !== 'word') ? `
+            <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">
+              ${esc(res.phonetic || '')} ${res.part_of_speech && res.part_of_speech !== 'word' ? `· ${esc(res.part_of_speech)}` : ''}
+            </div>
+          ` : ''}
+        </div>
+        <button class="icon-btn" id="rp-close" style="width:26px; height:26px; font-size:12px; flex-shrink:0;">✕</button>
+      </div>
+
+      <div style="font-size:16.5px; font-weight:700; color:var(--accent); margin:8px 0 4px;">
+        ${esc(res.translation || 'Переклад не знайдено')}
+      </div>
+      ${alts.length ? `<div style="font-size:12px; color:var(--text-secondary); margin-bottom:6px;">Також: ${esc(alts.join(', '))}</div>` : ''}
+      ${res.definition_en ? `<div style="font-size:12px; color:var(--text-muted); line-height:1.4; margin-bottom:8px;">${esc(res.definition_en)}</div>` : ''}
+
+      <div class="reader-pop-actions">
+        <button class="btn btn-secondary btn-sm" id="rp-speak" title="Озвучити">🔊</button>
+        <button class="btn btn-secondary btn-sm" id="rp-video" title="Відео-вимова від носіїв">🎬 Відео</button>
+        <button class="btn ${isSaved ? 'btn-emerald' : 'btn-primary'} btn-sm" id="rp-save" style="flex:1;" ${isSaved ? 'disabled' : ''}>
+          ${isSaved ? '✓ Вже у словнику' : '+ У словник'}
+        </button>
+      </div>
+      ${contextSentence && !isSaved ? `
+        <div style="font-size:11px; color:var(--text-muted); margin-top:7px; line-height:1.35;">
+          Контекст збережеться як Приклад #1, а інші довантажаться у фоні ✨
+        </div>
+      ` : ''}
+    `;
+
+    positionPopover(pop, anchorRect);
+    pop.querySelector('#rp-close')?.addEventListener('click', closeInteractivePopover);
+    pop.querySelector('#rp-speak')?.addEventListener('click', () => {
+      speakEnglish(res.text || clean, { audioUrl: res.audio_url || '' });
+    });
+    pop.querySelector('#rp-video')?.addEventListener('click', () => {
+      const w = res.text || clean;
+      closeInteractivePopover();
+      openVideoPronunciationModal(w, opts.app);
+    });
+
+    const saveBtn = pop.querySelector('#rp-save');
+    saveBtn?.addEventListener('click', async () => {
+      saveBtn.disabled = true;
+      saveBtn.textContent = '⏳ Зберігаємо...';
+      try {
+        const curProg = opts.getProgress ? opts.getProgress() : {};
+        const saved = await api.quickSaveFromContext({
+          text: res.text || clean,
+          translation: res.translation || '',
+          context_sentence: contextSentence || '',
+          category: opts.category || 'Читалка',
+          book_id: opts.bookId || undefined,
+          chapter_index: curProg.chapter_index || 0,
+          page_index: curProg.page_index || 0,
+          scroll_pct: curProg.scroll_pct || 0,
+        });
+        sfx.correct(2);
+        saveBtn.className = 'btn btn-emerald btn-sm';
+        saveBtn.textContent = '✓ Додано у словник!';
+        const lowKey = (res.text || clean).toLowerCase();
+        if (clientLookupCache.has(lowKey)) {
+          clientLookupCache.set(lowKey, { ...clientLookupCache.get(lowKey), in_vocabulary: true });
+        }
+        opts.app?.toast(
+          saved.enriching_in_background
+            ? `Додано «${saved.word?.word || clean}»! Приклади довантажуються у фоні ✨`
+            : `Додано «${saved.word?.word || clean}» із 3 прикладами!`,
+          'ok'
+        );
+        opts.onWordSaved?.(saved.word, saved.known_words);
+        opts.app?.refreshBootstrap(true);
+      } catch (err) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = '+ У словник';
+        opts.app?.toast(err.message || 'Помилка збереження', 'err');
+      }
+    });
+  }
 
   async function openLookupPopover(selectedText, contextSentence, anchorRect) {
     const clean = String(selectedText || '').replace(/\s+/g, ' ').trim();
     if (!clean || !/[A-Za-z]/.test(clean) || clean.length > 110) return;
 
     closeInteractivePopover();
+    opts.onPopoverOpen?.();
+    activeCloseCallback = opts.onPopoverClose || null;
 
     const pop = document.createElement('div');
     pop.className = 'reader-popover';
-    pop.innerHTML = `
-      <div class="reader-pop-top">
-        <div style="font-weight:800; font-size:16px; color:var(--text);">${esc(clean)}</div>
-        <button class="icon-btn" id="rp-close" style="width:26px; height:26px; font-size:12px;">✕</button>
-      </div>
-      <div style="display:flex; align-items:center; gap:8px; padding:10px 0; color:var(--text-secondary); font-size:13px;">
-        <div class="spinner" style="width:16px; height:16px; border-width:2px;"></div>
-        <span>Перекладаємо...</span>
-      </div>
-    `;
     document.body.appendChild(pop);
     activePopoverEl = pop;
-    positionPopover(pop, anchorRect);
-
-    pop.querySelector('#rp-close')?.addEventListener('click', closeInteractivePopover);
 
     outsideClickHandler = (ev) => {
       if (activePopoverEl && !activePopoverEl.contains(ev.target)) {
@@ -142,6 +267,47 @@ export function attachInteractiveText(rootEl, opts = {}) {
     };
     document.addEventListener('keydown', escKeyHandler);
 
+    // 0 ms INSTANT hit from client-side cache (populated by page/scene prefetch or previous click)!
+    const lowKey = clean.toLowerCase();
+    const cached = clientLookupCache.get(lowKey);
+    if (cached && cached.translation) {
+      renderPopoverContent(pop, clean, cached, contextSentence, anchorRect);
+      // If cached entry came from batch prefetch (no IPA/def yet), silently upgrade in background!
+      if (!cached.phonetic && !cached.definition_en && !cached.is_phrase && cached.source === 'prefetch_gt') {
+        const prog = opts.getProgress ? opts.getProgress() : {};
+        api.inlineLookup({
+          text: clean,
+          context_sentence: contextSentence,
+          book_id: opts.bookId || undefined,
+          chapter_index: prog.chapter_index || 0,
+          page_index: prog.page_index || 0,
+          scroll_pct: prog.scroll_pct || 0,
+        }).then((fresh) => {
+          if (fresh && fresh.translation) {
+            clientLookupCache.set(lowKey, fresh);
+            if (activePopoverEl === pop && !pop.querySelector('#rp-save')?.textContent?.includes('Додано')) {
+              renderPopoverContent(pop, clean, fresh, contextSentence, anchorRect);
+            }
+          }
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    // Fast live lookup (~150-250 ms)
+    pop.innerHTML = `
+      <div class="reader-pop-top">
+        <div style="font-weight:800; font-size:16px; color:var(--text);">${esc(clean)}</div>
+        <button class="icon-btn" id="rp-close" style="width:26px; height:26px; font-size:12px;">✕</button>
+      </div>
+      <div style="display:flex; align-items:center; gap:8px; padding:10px 0; color:var(--text-secondary); font-size:13px;">
+        <div class="spinner" style="width:16px; height:16px; border-width:2px;"></div>
+        <span>Перекладаємо...</span>
+      </div>
+    `;
+    positionPopover(pop, anchorRect);
+    pop.querySelector('#rp-close')?.addEventListener('click', closeInteractivePopover);
+
     try {
       const prog = opts.getProgress ? opts.getProgress() : {};
       const res = await api.inlineLookup({
@@ -153,87 +319,11 @@ export function attachInteractiveText(rootEl, opts = {}) {
         scroll_pct: prog.scroll_pct || 0,
       });
 
+      if (res && res.translation) {
+        clientLookupCache.set(lowKey, res);
+      }
       if (!activePopoverEl || activePopoverEl !== pop) return;
-
-      const alts = (res.alt_translations || []).filter((a) => a && a !== res.translation).slice(0, 3);
-      const isSaved = Boolean(res.in_vocabulary);
-
-      pop.innerHTML = `
-        <div class="reader-pop-top">
-          <div style="min-width:0;">
-            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-              <span style="font-weight:800; font-size:17px; color:var(--text);">${esc(res.text || clean)}</span>
-              ${res.cefr ? `<span class="chip chip-accent" style="padding:1px 7px; font-size:10.5px;">${esc(res.cefr)}</span>` : ''}
-              ${res.is_phrase ? `<span class="chip chip-sky" style="padding:1px 7px; font-size:10.5px;">Вираз</span>` : ''}
-            </div>
-            ${res.phonetic || res.part_of_speech ? `
-              <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">
-                ${esc(res.phonetic || '')} ${res.part_of_speech ? `· ${esc(res.part_of_speech)}` : ''}
-              </div>
-            ` : ''}
-          </div>
-          <button class="icon-btn" id="rp-close" style="width:26px; height:26px; font-size:12px; flex-shrink:0;">✕</button>
-        </div>
-
-        <div style="font-size:16px; font-weight:700; color:var(--accent); margin:8px 0 4px;">
-          ${esc(res.translation || 'Переклад не знайдено')}
-        </div>
-        ${alts.length ? `<div style="font-size:12px; color:var(--text-secondary); margin-bottom:6px;">Також: ${esc(alts.join(', '))}</div>` : ''}
-        ${res.definition_en ? `<div style="font-size:12px; color:var(--text-muted); line-height:1.4; margin-bottom:8px;">${esc(res.definition_en)}</div>` : ''}
-
-        <div class="reader-pop-actions">
-          <button class="btn btn-secondary btn-sm" id="rp-speak" title="Озвучити">🔊</button>
-          <button class="btn btn-secondary btn-sm" id="rp-video" title="Відео-вимова від носіїв">🎬 Відео</button>
-          <button class="btn ${isSaved ? 'btn-emerald' : 'btn-primary'} btn-sm" id="rp-save" style="flex:1;" ${isSaved ? 'disabled' : ''}>
-            ${isSaved ? '✓ Вже у словнику' : '+ У словник'}
-          </button>
-        </div>
-        ${contextSentence && !isSaved ? `
-          <div style="font-size:11px; color:var(--text-muted); margin-top:7px; line-height:1.35;">
-            Контекстне речення збережеться як Приклад #1 ✨
-          </div>
-        ` : ''}
-      `;
-
-      positionPopover(pop, anchorRect);
-      pop.querySelector('#rp-close')?.addEventListener('click', closeInteractivePopover);
-      pop.querySelector('#rp-speak')?.addEventListener('click', () => {
-        speakEnglish(res.text || clean, { audioUrl: res.audio_url || '' });
-      });
-      pop.querySelector('#rp-video')?.addEventListener('click', () => {
-        const w = res.text || clean;
-        closeInteractivePopover();
-        openVideoPronunciationModal(w, opts.app);
-      });
-
-      const saveBtn = pop.querySelector('#rp-save');
-      saveBtn?.addEventListener('click', async () => {
-        saveBtn.disabled = true;
-        saveBtn.textContent = '⏳ Зберігаємо...';
-        try {
-          const curProg = opts.getProgress ? opts.getProgress() : {};
-          const saved = await api.quickSaveFromContext({
-            text: res.text || clean,
-            translation: res.translation || '',
-            context_sentence: contextSentence || '',
-            category: opts.category || 'Читалка',
-            book_id: opts.bookId || undefined,
-            chapter_index: curProg.chapter_index || 0,
-            page_index: curProg.page_index || 0,
-            scroll_pct: curProg.scroll_pct || 0,
-          });
-          sfx.correct(2);
-          saveBtn.className = 'btn btn-emerald btn-sm';
-          saveBtn.textContent = '✓ Додано у словник!';
-          opts.app?.toast(`Додано «${saved.word?.word || clean}» із 3 прикладами!`, 'ok');
-          opts.onWordSaved?.(saved.word, saved.known_words);
-          opts.app?.refreshBootstrap(true);
-        } catch (err) {
-          saveBtn.disabled = false;
-          saveBtn.textContent = '+ У словник';
-          opts.app?.toast(err.message || 'Помилка збереження', 'err');
-        }
-      });
+      renderPopoverContent(pop, clean, res, contextSentence, anchorRect);
     } catch (err) {
       if (activePopoverEl === pop) {
         pop.innerHTML = `

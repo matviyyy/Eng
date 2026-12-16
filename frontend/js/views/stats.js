@@ -12,7 +12,87 @@ import { api } from '../api.js';
 import { sfx } from '../audio.js';
 import { esc, GAME_MODE_NAMES } from '../utils.js';
 
-const UK_MONTHS_SHORT = ['Січ', 'Лют', 'Бер', 'Кві', 'Тра', 'Чер', 'Лип', 'Сер', 'Вер', 'Жов', 'Лис', 'Гру'];
+function formatUah(val) {
+  const n = Number(val || 0);
+  return `${n.toFixed(n % 1 === 0 ? 0 : 2)} ₴`;
+}
+
+function buildActivityStackedChartSvg(series, categories) {
+  const W = 620;
+  const H = 215;
+  const padL = 46;
+  const padR = 14;
+  const padT = 16;
+  const padB = 28;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const baseY = padT + plotH;
+
+  const list = series && series.length ? series : [];
+  const rawMax = Math.max(...list.map((d) => Number(d.total_uah || 0)), 16);
+  const step = rawMax <= 16 ? 4 : rawMax <= 40 ? 10 : rawMax <= 80 ? 20 : rawMax <= 160 ? 40 : Math.ceil(rawMax / 4 / 10) * 10;
+  const yMax = Math.max(step * 4, Math.ceil(rawMax / step) * step);
+
+  const gridLines = [0, 1, 2, 3, 4].map((t) => {
+    const val = Math.round((yMax / 4) * t);
+    const y = baseY - (t / 4) * plotH;
+    return `
+      <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}"
+        stroke="var(--border)" stroke-dasharray="${t === 0 ? 'none' : '4 4'}" stroke-width="1" />
+      <text x="${padL - 7}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10.5" fill="var(--text-muted)">${val} ₴</text>
+    `;
+  }).join('');
+
+  const n = Math.max(1, list.length);
+  const slotW = plotW / n;
+  const barW = Math.max(6, Math.min(34, slotW * 0.62));
+
+  const bars = list.map((d, idx) => {
+    const cx = padL + slotW * idx + slotW / 2;
+    const x = cx - barW / 2;
+    let curY = baseY;
+    const segs = [];
+    const tipParts = [];
+
+    for (const cat of categories) {
+      const val = Number(d.by_type?.[cat.id] || 0);
+      if (val <= 0) continue;
+      const h = Math.max(2, (val / yMax) * plotH);
+      curY -= h;
+      segs.push(
+        `<rect x="${x.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2.5" fill="${cat.color}" />`
+      );
+      tipParts.push(`${cat.icon} ${cat.label}: +${formatUah(val)}`);
+    }
+
+    const total = Number(d.total_uah || 0);
+    if (!segs.length) {
+      segs.push(
+        `<rect x="${x.toFixed(1)}" y="${(baseY - 2).toFixed(1)}" width="${barW.toFixed(1)}" height="2" rx="1" fill="var(--border)" opacity="0.6" />`
+      );
+    }
+
+    const tip = total > 0
+      ? `${d.date} · Разом: +${formatUah(total)}\n${tipParts.join('\n')}`
+      : `${d.date} · 0 ₴`;
+
+    const showLabel = n <= 10 || idx % 4 === 0 || idx === n - 1;
+    return `
+      <g>
+        <title>${esc(tip)}</title>
+        ${segs.join('')}
+        ${showLabel ? `<text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${esc(d.label)}</text>` : ''}
+      </g>
+    `;
+  }).join('');
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%; height:auto; display:block; overflow:visible;">
+      ${gridLines}
+      ${bars}
+    </svg>
+  `;
+}
 
 const SESSION_TYPE_LABELS = {
   learn_new: 'Вивчення нових',
@@ -242,25 +322,23 @@ export async function renderStatsView(container, app) {
       </circle>`;
     }).join('');
 
-    // Build 12-week (84 days) heatmap columns + dynamic month labels
-    const heatmap = stats.heatmap || [];
-    let heatColsHtml = '';
-    const monthLabels = [];
-    let prevMonth = -1;
-    for (let c = 0; c < 12; c++) {
-      const slice = heatmap.slice(c * 7, c * 7 + 7);
-      const firstDateStr = slice[0]?.date || '';
-      const mIdx = firstDateStr ? Number(firstDateStr.slice(5, 7)) - 1 : -1;
-      if (mIdx >= 0 && mIdx !== prevMonth) {
-        monthLabels.push(UK_MONTHS_SHORT[mIdx] || '');
-        prevMonth = mIdx;
-      } else {
-        monthLabels.push('');
-      }
-      heatColsHtml += `<div class="heat-col">${slice.map((cell) => `
-        <div class="heat-cell l${cell.level}" title="${cell.date}: ${cell.reviews} відповідей, +${cell.xp} XP"></div>
-      `).join('')}</div>`;
-    }
+    // Activity & Treats Balance data (replaces old Activity Calendar!)
+    const ar = stats.activity_rewards || {
+      balance_uah: 0,
+      total_earned_uah: 0,
+      total_redeemed_uah: 0,
+      today_earned_uah: 0,
+      daily_max_possible_uah: 142,
+      categories: [],
+      daily_30: [],
+      recent_redeems: [],
+    };
+    const arDaily30 = ar.daily_30 || [];
+    const arActiveSeries = period === 'week' ? arDaily30.slice(-7) : arDaily30;
+    const arPeriodEarned = arActiveSeries.reduce((acc, d) => acc + Number(d.total_uah || 0), 0);
+    const arChartLabel = period === 'week'
+      ? 'Активність за останні 7 днів'
+      : (period === 'month' ? 'Активність за останні 30 днів' : 'Активність у програмі (ост. 30 дн.)');
 
     const unlockedCount = (stats.achievements || []).filter((a) => a.unlocked).length;
     const weakWords = stats.weak_words || [];
@@ -407,38 +485,54 @@ export async function renderStatsView(container, app) {
         </div>
       </div>
 
-      <!-- Bottom Split: Calendar Heatmap + Game Formats & Difficult Words -->
+      <!-- Bottom Split: Program Activity & Treats Balance Chart + Game Formats & Difficult Words -->
       <div class="grid-split" style="margin-bottom:20px;">
-        <!-- Calendar Activity Heatmap -->
+        <!-- Program Activity Chart & Treats Balance -->
         <div class="card">
-          <div class="card-title">
-            <span>Календар активності</span>
-            <span style="font-size:12.5px; font-weight:600; color:var(--text-muted);">
-              Поточний стрік: <strong style="color:var(--emerald-text);">${pluralDaysUk(p.streak_days || 0)} поспіль</strong>
-            </span>
-          </div>
-          <div class="heatmap-wrap">
-            <div class="heat-months-row">
-              <span></span>
-              <div class="heat-months">
-                ${monthLabels.map((m) => `<span>${m}</span>`).join('')}
+          <div class="card-title" style="flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+            <div>
+              <span>🎁 ${arChartLabel}</span>
+              <div style="font-size:12px; font-weight:500; color:var(--text-muted); margin-top:2px;">
+                За період: <strong style="color:var(--text);">+${formatUah(arPeriodEarned)}</strong> · Сьогодні: <strong style="color:var(--emerald-text);">+${formatUah(ar.today_earned_uah)}</strong>
               </div>
             </div>
-            <div class="heat-body-row">
-              <div class="heat-day-labels">
-                <span>Пн</span><span>Вт</span><span>Ср</span><span>Чт</span><span>Пт</span><span>Сб</span><span>Нд</span>
-              </div>
-              <div class="heatmap-grid">${heatColsHtml}</div>
+            <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+              <span class="balance-pill" title="Доступний баланс на смаколики">🍬 ${formatUah(ar.balance_uah)}</span>
+              <button class="btn btn-ghost btn-sm" id="st-rates-btn" title="Як нараховується баланс">ℹ️ Тарифи</button>
+              <button class="btn btn-secondary btn-sm" id="st-redeem-btn" title="Списати баланс при купівлі смаколиків">🛍️ Видати</button>
             </div>
           </div>
-          <div style="display:flex; align-items:center; justify-content:flex-end; gap:6px; margin-top:12px; font-size:11px; color:var(--text-muted);">
-            <span>Менше</span>
-            <span class="heat-cell l0" style="width:12px; height:12px;"></span>
-            <span class="heat-cell l1" style="width:12px; height:12px;"></span>
-            <span class="heat-cell l2" style="width:12px; height:12px;"></span>
-            <span class="heat-cell l3" style="width:12px; height:12px;"></span>
-            <span class="heat-cell l4" style="width:12px; height:12px;"></span>
-            <span>Більше</span>
+
+          ${buildActivityStackedChartSvg(arActiveSeries, ar.categories || [])}
+
+          <!-- 6-Category Legend & Daily Cap Strip -->
+          <div class="activity-cat-grid">
+            ${(ar.categories || []).map((c) => {
+              const pVal = period === 'week' ? c.week_uah : (period === 'month' ? c.month_uah : c.all_uah);
+              const capPct = Math.min(100, Math.round((Number(c.today_uah || 0) / Math.max(1, Number(c.daily_cap_uah || 1))) * 100));
+              return `
+                <div class="activity-cat-item" title="${esc(c.rate_desc)} (ліміт ${c.daily_cap_uah} ₴/день)">
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:12px;">
+                    <span style="display:flex; align-items:center; gap:6px; min-width:0; color:var(--text-secondary);">
+                      <span style="width:9px; height:9px; border-radius:3px; background:${c.color}; flex-shrink:0;"></span>
+                      <span style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${c.icon} ${esc(c.label)}</span>
+                    </span>
+                    <strong style="color:var(--text); white-space:nowrap;">+${formatUah(pVal)}</strong>
+                  </div>
+                  <div style="display:flex; align-items:center; gap:6px; margin-top:4px;">
+                    <div class="prog-track" style="height:4px; flex:1;">
+                      <div style="height:100%; border-radius:99px; background:${c.color}; width:${capPct}%;"></div>
+                    </div>
+                    <span style="font-size:10.5px; color:var(--text-muted); white-space:nowrap;">${formatUah(c.today_uah)} / ${c.daily_cap_uah}</span>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-top:12px; padding-top:10px; border-top:1px solid var(--border); font-size:11.5px; color:var(--text-muted);">
+            <span>Всього зароблено: <strong style="color:var(--text);">${formatUah(ar.total_earned_uah)}</strong></span>
+            <span>Видано на смаколики: <strong style="color:var(--text);">${formatUah(ar.total_redeemed_uah)}</strong></span>
           </div>
         </div>
 
@@ -549,6 +643,97 @@ export async function renderStatsView(container, app) {
         sfx.click();
         period = btn.dataset.period;
         render();
+      });
+    });
+
+    // Rates Info Modal
+    container.querySelector('#st-rates-btn')?.addEventListener('click', () => {
+      sfx.click();
+      app.openModal(`
+        <div class="modal-header">
+          <h2>ℹ️ Тестові тарифи балансу смаколиків</h2>
+          <button class="icon-btn" id="rt-close" style="width:32px;">✕</button>
+        </div>
+        <p style="font-size:13px; color:var(--text-secondary); margin-bottom:12px; line-height:1.5;">
+          Складніша активна робота з пам'яттю приносить найбільше, а легкі активності мають м'який денний ліміт, щоб баланс залишався справедливим і збалансованим.
+        </p>
+        <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px;">
+          ${(ar.categories || []).map((c) => `
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:9px 11px; border-radius:10px; background:var(--bg-input); border:1px solid var(--border); font-size:13px;">
+              <div>
+                <div style="font-weight:700; color:var(--text);">${c.icon} ${esc(c.label)}</div>
+                <div style="font-size:11.5px; color:var(--text-muted);">${esc(c.rate_desc)}</div>
+              </div>
+              <div style="text-align:right; flex-shrink:0;">
+                <span class="chip" style="border-color:${c.color}; color:var(--text);">до ${c.daily_cap_uah} ₴/день</span>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+        <div style="font-size:12px; color:var(--text-muted); text-align:right;">
+          Максимум за день (усі 6 категорій): <strong>${formatUah(ar.daily_max_possible_uah)}</strong>
+        </div>
+      `, (m) => {
+        m.querySelector('#rt-close')?.addEventListener('click', () => app.closeModal());
+      });
+    });
+
+    // Redeem Treats Balance Modal
+    container.querySelector('#st-redeem-btn')?.addEventListener('click', () => {
+      sfx.click();
+      const redeems = ar.recent_redeems || [];
+      app.openModal(`
+        <div class="modal-header">
+          <h2>🛍️ Видати смаколики (списати баланс)</h2>
+          <button class="icon-btn" id="rdm-close" style="width:32px;">✕</button>
+        </div>
+        <div style="padding:10px 12px; border-radius:10px; background:var(--bg-input); border:1px solid var(--border); margin-bottom:14px; display:flex; justify-content:space-between; align-items:center;">
+          <span style="font-size:13px; color:var(--text-secondary);">Доступно зараз:</span>
+          <strong style="font-size:18px; color:var(--emerald-text);">🍬 ${formatUah(ar.balance_uah)}</strong>
+        </div>
+        <form id="rdm-form" style="display:flex; flex-direction:column; gap:10px; margin-bottom:14px;">
+          <div>
+            <label class="label">Сума списання (₴) *</label>
+            <input class="input" id="rdm-amount" type="number" step="0.5" min="0.5" max="${Number(ar.balance_uah || 0)}" placeholder="Наприклад: 150" required />
+          </div>
+          <div>
+            <label class="label">Що купили / коментар</label>
+            <input class="input" id="rdm-note" placeholder="Наприклад: Морозиво, суші або кава 🍰" />
+          </div>
+          <button class="btn btn-primary" type="submit" ${Number(ar.balance_uah || 0) <= 0 ? 'disabled' : ''}>✅ Списати з балансу</button>
+        </form>
+        ${redeems.length ? `
+          <div style="border-top:1px solid var(--border); padding-top:10px;">
+            <div style="font-size:12px; font-weight:700; color:var(--text-muted); margin-bottom:6px;">Останні видачі смаколиків:</div>
+            <div style="display:flex; flex-direction:column; gap:5px; max-height:150px; overflow-y:auto;">
+              ${redeems.map((r) => `
+                <div style="display:flex; justify-content:space-between; font-size:12px; padding:5px 8px; border-radius:7px; background:var(--bg-input);">
+                  <span>${esc(r.study_date)} · ${esc(r.note || 'Смаколики')}</span>
+                  <strong style="color:var(--rose-text);">−${formatUah(r.amount_uah)}</strong>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        ` : ''}
+      `, (m) => {
+        m.querySelector('#rdm-close')?.addEventListener('click', () => app.closeModal());
+        m.querySelector('#rdm-form')?.addEventListener('submit', async (ev) => {
+          ev.preventDefault();
+          const amt = Number(m.querySelector('#rdm-amount').value);
+          const note = m.querySelector('#rdm-note').value.trim();
+          try {
+            const res = await api.redeemRewards(amt, note);
+            sfx.correct(3);
+            app.closeModal();
+            app.toast(`Списано ${formatUah(res.redeemed_uah)}! Залишок: ${formatUah(res.balance_uah)}`, 'ok');
+            const fresh = await api.getStats();
+            Object.assign(stats, fresh);
+            app.state.stats = fresh;
+            render();
+          } catch (err) {
+            app.toast(err.message || 'Помилка списання', 'err');
+          }
+        });
       });
     });
 

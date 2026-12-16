@@ -6,6 +6,7 @@ import { api, setApiProfileId } from './api.js';
 import { configureAudio, sfx } from './audio.js';
 import { esc } from './utils.js';
 import { renderAddWordView } from './views/add_word.js';
+import { cleanupCinemaListeners, renderCinemaView } from './views/cinema.js';
 import { renderDashboardView } from './views/dashboard.js';
 import { renderDiscoverView } from './views/discover.js';
 import { cleanupGameListeners, renderGameView } from './views/game.js';
@@ -226,6 +227,7 @@ class LexiQuestApp {
   async navigate(route, params = {}) {
     cleanupGameListeners();
     cleanupReaderListeners();
+    cleanupCinemaListeners();
     this.route = route;
     document.querySelectorAll('#nav-list .nav-item').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.route === route);
@@ -242,6 +244,8 @@ class LexiQuestApp {
       await renderGrammarView(main, this, params);
     } else if (route === 'reader') {
       await renderReaderView(main, this, params);
+    } else if (route === 'cinema') {
+      await renderCinemaView(main, this, params);
     } else if (route === 'discover') {
       await renderDiscoverView(main, this, params);
     } else if (route === 'add') {

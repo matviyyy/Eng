@@ -16,6 +16,7 @@ export async function renderAddWordView(container, app, params = {}) {
   let currentLookup = null;
   let shownExampleTexts = [];
   let lastSavedWord = null;
+  let enrichToken = 0;
 
   container.innerHTML = `
     <div class="page-header">
@@ -113,8 +114,11 @@ export async function renderAddWordView(container, app, params = {}) {
 
       <!-- 3 Example Sentences Section -->
       <div style="margin-bottom:18px;">
-        <div class="card-title" style="margin-bottom:10px;">
-          <span>📖 3 речення-приклади (використовуються в іграх «Пропуск», «Архітектор», «Аудіо»!)</span>
+        <div class="card-title" style="margin-bottom:10px; gap:8px; flex-wrap:wrap;">
+          <span style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span>📖 3 речення-приклади (використовуються в іграх!)</span>
+            <span id="ex-load-badge" class="chip" hidden style="font-size:11.5px;"></span>
+          </span>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-regen-examples">↻ Інші 3 приклади</button>
         </div>
 
@@ -125,7 +129,7 @@ export async function renderAddWordView(container, app, params = {}) {
                 <span>Приклад #${i + 1}</span>
                 <button type="button" class="btn btn-ghost btn-sm" data-play-ex="${i}">🔊 Послухати</button>
               </div>
-              <input class="input" id="f-ex-en-${i}" placeholder="Англійське речення з використанням слова..." required />
+              <input class="input" id="f-ex-en-${i}" placeholder="Підтягнеться автоматично (можна зберегти слово вже зараз — довантажиться у фоні!)" />
               <input class="input" id="f-ex-uk-${i}" placeholder="Український переклад речення..." />
             </div>
           `).join('')}
@@ -163,6 +167,64 @@ export async function renderAddWordView(container, app, params = {}) {
   const fVars = container.querySelector('#f-variants');
   const fDef = container.querySelector('#f-def');
   const altChips = container.querySelector('#alt-trans-chips');
+  const exLoadBadge = container.querySelector('#ex-load-badge');
+
+  function setExBadge(text = '', cls = 'chip') {
+    if (!exLoadBadge) return;
+    if (!text) {
+      exLoadBadge.hidden = true;
+      return;
+    }
+    exLoadBadge.className = cls;
+    exLoadBadge.textContent = text;
+    exLoadBadge.hidden = false;
+  }
+
+  function renderAltChips(data) {
+    const alts = [data.translation, ...(data.alt_translations || [])].filter(Boolean);
+    const uniqueAlts = [...new Set(alts)];
+    altChips.innerHTML = uniqueAlts.length > 1
+      ? `<span style="font-size:11.5px; color:var(--text-muted); align-self:center;">Варіанти перекладу:</span>` +
+        uniqueAlts.map((t) => `<button type="button" class="chip chip-btn" data-alt-tr="${esc(t)}">${esc(t)}</button>`).join('')
+      : '';
+    altChips.querySelectorAll('[data-alt-tr]').forEach((b) => {
+      b.addEventListener('click', () => {
+        sfx.click();
+        fTrans.value = b.dataset.altTr;
+      });
+    });
+  }
+
+  function renderDuplicateNotice(data) {
+    if (data.already_in_vocabulary) {
+      dupWarn.hidden = false;
+      dupWarn.innerHTML = `
+        <div class="feedback-banner err" style="margin-top:0; border-color:var(--amber); background:var(--amber-soft);">
+          <div>⚠️ Слово <strong>${esc(data.word)}</strong> вже є у твоєму словнику! Ти можеш потренувати його або відредагувати у розділі «Словник».</div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-go-existing">▶ Тренувати</button>
+        </div>
+      `;
+      dupWarn.querySelector('#btn-go-existing')?.addEventListener('click', () => {
+        app.navigate('game', { autoStart: true, word_ids: [data.existing_word_id], length: 'quick' });
+      });
+    } else {
+      dupWarn.hidden = true;
+    }
+  }
+
+  function fillExamples(exs, overwriteExisting = true) {
+    for (let i = 0; i < 3; i++) {
+      const ex = exs[i] || { en: '', uk: '' };
+      const enInp = container.querySelector(`#f-ex-en-${i}`);
+      const ukInp = container.querySelector(`#f-ex-uk-${i}`);
+      if (!enInp || !ukInp) continue;
+      if (overwriteExisting || !enInp.value.trim()) {
+        enInp.value = ex.en || '';
+        ukInp.value = ex.uk || '';
+      }
+      if (ex.en) shownExampleTexts.push(ex.en);
+    }
+  }
 
   async function runSuggest(query) {
     const q = query.trim();
@@ -209,72 +271,78 @@ export async function renderAddWordView(container, app, params = {}) {
   async function enrichWord(word, refreshExamples = false) {
     const clean = (word || '').trim();
     if (!clean) return;
+    const myToken = ++enrichToken;
     spinner.hidden = false;
     okBanner.hidden = true;
+
     try {
-      const data = await api.lookupWord(clean, refreshExamples, refreshExamples ? shownExampleTexts : []);
-      currentLookup = data;
-      fWord.value = data.word || clean;
+      // PHASE 1 (Instant: 1-250 ms): fill translation, IPA, POS, CEFR, variants immediately!
       if (!refreshExamples) {
-        fTrans.value = data.translation || '';
-        fPhon.value = data.phonetic || '';
-        fDef.value = data.definition_en || '';
-        fVars.value = (data.spelling_variants || []).join(', ');
-        if (data.cefr) fCefr.value = data.cefr;
-        const posVal = (data.part_of_speech || '').toLowerCase();
+        fWord.value = clean;
+        const fast = await api.fastLookupWord(clean, true);
+        if (myToken !== enrichToken) return;
+
+        currentLookup = fast;
+        fWord.value = fast.word || clean;
+        fTrans.value = fast.translation || '';
+        fPhon.value = fast.phonetic || '';
+        fDef.value = fast.definition_en || '';
+        fVars.value = (fast.spelling_variants || []).join(', ');
+        if (fast.cefr) fCefr.value = fast.cefr;
+        const posVal = (fast.part_of_speech || '').toLowerCase();
         if (['noun', 'verb', 'adjective', 'adverb', 'phrase'].includes(posVal)) fPos.value = posVal;
         else fPos.value = '';
         shownExampleTexts = [];
-      }
+        renderAltChips(fast);
+        renderDuplicateNotice(fast);
+        spinner.hidden = true;
 
-      // Render clickable alternative translations
-      const alts = [data.translation, ...(data.alt_translations || [])].filter(Boolean);
-      const uniqueAlts = [...new Set(alts)];
-      altChips.innerHTML = uniqueAlts.length > 1
-        ? `<span style="font-size:11.5px; color:var(--text-muted); align-self:center;">Варіанти перекладу:</span>` +
-          uniqueAlts.map((t) => `<button type="button" class="chip chip-btn" data-alt-tr="${esc(t)}">${esc(t)}</button>`).join('')
-        : '';
-      altChips.querySelectorAll('[data-alt-tr]').forEach((b) => {
-        b.addEventListener('click', () => {
-          sfx.click();
-          fTrans.value = b.dataset.altTr;
-        });
-      });
+        if (fast.examples_ready && (fast.examples || []).length >= 3) {
+          fillExamples(fast.examples, true);
+          setExBadge('✓ 3 приклади готові', 'chip chip-emerald');
+          app.toast(`Миттєво підібрано переклад і 3 приклади для «${fast.word}»!`, 'ok');
+          return;
+        }
 
-      // Populate all 3 example sentences
-      const exs = data.examples || [];
-      for (let i = 0; i < 3; i++) {
-        const ex = exs[i] || { en: '', uk: '' };
-        container.querySelector(`#f-ex-en-${i}`).value = ex.en || '';
-        container.querySelector(`#f-ex-uk-${i}`).value = ex.uk || '';
-        if (ex.en) shownExampleTexts.push(ex.en);
-      }
-
-      // Duplicate notice
-      if (data.already_in_vocabulary) {
-        dupWarn.hidden = false;
-        dupWarn.innerHTML = `
-          <div class="feedback-banner err" style="margin-top:0; border-color:var(--amber); background:var(--amber-soft);">
-            <div>⚠️ Слово <strong>${esc(data.word)}</strong> вже є у твоєму словнику! Ти можеш потренувати його або відредагувати у розділі «Словник».</div>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-go-existing">▶ Тренувати</button>
-          </div>
-        `;
-        dupWarn.querySelector('#btn-go-existing')?.addEventListener('click', () => {
-          app.navigate('game', { autoStart: true, word_ids: [data.existing_word_id], length: 'quick' });
-        });
+        // Clear old examples & let user save IMMEDIATELY while examples load in background!
+        fillExamples([], true);
+        setExBadge('⏳ Підбираємо 3 приклади... (можна вже тиснути «Зберегти»!)', 'chip chip-sky');
       } else {
-        dupWarn.hidden = true;
+        setExBadge('⏳ Підбираємо 3 нові приклади...', 'chip chip-sky');
       }
 
-      // Also refresh spelling suggestions strip for chosen word (shows UK/US + forms)
+      // PHASE 2 (Non-blocking background): fetch full 3 CEFR examples + forms + IPA
+      const data = await api.lookupWord(clean, refreshExamples, refreshExamples ? shownExampleTexts : []);
+      if (myToken !== enrichToken) return;
+
+      currentLookup = data;
       if (!refreshExamples) {
-        runSuggest(clean);
+        // Fill any missing metadata without clobbering user's edits
+        if (!fTrans.value.trim() && data.translation) fTrans.value = data.translation;
+        if (!fPhon.value.trim() && data.phonetic) fPhon.value = data.phonetic;
+        if (!fDef.value.trim() && data.definition_en) fDef.value = data.definition_en;
+        if (!fVars.value.trim() && (data.spelling_variants || []).length) fVars.value = data.spelling_variants.join(', ');
+        if (data.cefr) fCefr.value = data.cefr;
+        const posVal = (data.part_of_speech || '').toLowerCase();
+        if (!fPos.value && ['noun', 'verb', 'adjective', 'adverb', 'phrase'].includes(posVal)) fPos.value = posVal;
+        renderAltChips(data);
+        renderDuplicateNotice(data);
       }
-      app.toast(refreshExamples ? 'Оновлено 3 нові речення-приклади!' : `Підібрано переклад і 3 приклади для «${data.word}»!`, 'ok');
+
+      fillExamples(data.examples || [], refreshExamples);
+      setExBadge('✓ 3 приклади готові', 'chip chip-emerald');
+      if (refreshExamples) {
+        app.toast('Оновлено 3 нові речення-приклади!', 'ok');
+      }
     } catch (err) {
-      app.toast(`Не вдалося завантажити дані: ${err.message}`, 'err');
+      if (myToken === enrichToken) {
+        setExBadge('⚠️ Можна зберегти без очікування', 'chip');
+        app.toast(`Не вдалося завантажити дані: ${err.message}`, 'err');
+      }
     } finally {
-      spinner.hidden = true;
+      if (myToken === enrichToken) {
+        spinner.hidden = true;
+      }
     }
   }
 
@@ -331,9 +399,11 @@ export async function renderAddWordView(container, app, params = {}) {
   });
 
   container.querySelector('#btn-reset-forge')?.addEventListener('click', () => {
+    enrichToken++;
     searchInp.value = '';
     container.querySelector('#word-forge-form').reset();
     altChips.innerHTML = '';
+    setExBadge('');
     sugWrap.hidden = true;
     dupWarn.hidden = true;
     currentLookup = null;
@@ -349,6 +419,8 @@ export async function renderAddWordView(container, app, params = {}) {
       app.toast('Заповни слово та український переклад!', 'err');
       return;
     }
+    // Cancel any in-flight Phase-2 UI update for this word; server handles background enrichment!
+    enrichToken++;
     const examples = [0, 1, 2].map((i) => ({
       en: container.querySelector(`#f-ex-en-${i}`).value.trim(),
       uk: container.querySelector(`#f-ex-uk-${i}`).value.trim(),
@@ -379,13 +451,17 @@ export async function renderAddWordView(container, app, params = {}) {
       lastSavedWord = res.word;
       await app.refreshBootstrap(true);
 
+      const bgNote = res.enriching_in_background
+        ? ' · ⏳ 3 живі приклади та транскрипція довантажуються у фоні!'
+        : '';
+
       okBanner.hidden = false;
       okBanner.innerHTML = `
         <div class="feedback-banner ok" style="margin-top:0;">
           <div>
-            <strong>🎉 Слово «${esc(res.word.word)}» + 3 речення-приклади додано! (+10 XP · +5 Іскор)</strong>
+            <strong>🎉 Слово «${esc(res.word.word)}» збережено! (+10 XP · +5 Іскор)</strong>
             <div style="font-size:13px; color:var(--text-secondary); margin-top:2px;">
-              ${res.word.is_shared ? '💑 Доступно в обох профілях!' : '🔒 Збережено в твоєму особистому словнику.'}
+              ${res.word.is_shared ? '💑 Доступно в обох профілях!' : '🔒 Збережено в твоєму особистому словнику.'}${bgNote}
             </div>
           </div>
           <div style="display:flex; gap:8px;">
@@ -402,6 +478,7 @@ export async function renderAddWordView(container, app, params = {}) {
       container.querySelector('#word-forge-form').reset();
       container.querySelector('#f-shared').checked = true;
       altChips.innerHTML = '';
+      setExBadge('');
       sugWrap.hidden = true;
       dupWarn.hidden = true;
       currentLookup = null;

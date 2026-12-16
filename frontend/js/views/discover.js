@@ -34,6 +34,15 @@ export async function renderDiscoverView(container, app, params = {}) {
   let proverbs = null;
   let facts = null;
   let revealedUk = new Set();
+  let lastDiscoveryTrackAt = 0;
+
+  function creditDiscoveryBatch(label) {
+    const now = Date.now();
+    // Anti-spam cooldown: credit at most once per 45 seconds when reading proverbs/facts
+    if (now - lastDiscoveryTrackAt < 45000) return;
+    lastDiscoveryTrackAt = now;
+    api.trackActivity('discovery', 1.0, label).catch(() => {});
+  }
 
   function renderShell() {
     closeInteractivePopover();
@@ -319,6 +328,7 @@ export async function renderDiscoverView(container, app, params = {}) {
         proverbs = res.items || [];
         knownWords = res.known_words || knownWords;
         revealedUk = new Set();
+        creditDiscoveryBatch("Прислів'я англійською");
       } catch (err) {
         slot.innerHTML = `<div class="card"><p style="color:var(--rose-text);">${esc(err.message)}</p></div>`;
         return;
@@ -403,6 +413,7 @@ export async function renderDiscoverView(container, app, params = {}) {
         facts = res.items || [];
         knownWords = res.known_words || knownWords;
         revealedUk = new Set();
+        creditDiscoveryBatch('Цікаві факти англійською');
       } catch (err) {
         slot.innerHTML = `<div class="card"><p style="color:var(--rose-text);">${esc(err.message)}</p></div>`;
         return;

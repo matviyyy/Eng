@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from backend.cinema_service import CinemaService, parse_srt_vtt_cues
 from backend.database import Database
 from backend.dictionary_service import DictionaryService
 from backend.discovery_service import DiscoveryService
@@ -51,6 +52,7 @@ class AppContext:
         self.db = Database(db_path or (self.app_root / "data" / "lexiquest.db"))
         self.dictionary = DictionaryService(self.db)
         self.discovery = DiscoveryService(self.db, self.dictionary)
+        self.cinema = CinemaService(self.db, self.dictionary)
         self.grammar = GrammarService(self.db)
         self.updater = UpdateManager(self.app_root, self.db)
         self.port = port
@@ -359,6 +361,32 @@ def make_handler(ctx: AppContext):
                 self._send_json({"known_words": ctx.db.get_known_words_map(pid)})
                 return
 
+            # ---- YouTube Cinema & Subtitle Search GET ----
+
+            if path == "/api/cinema/youtube":
+                self._send_json({
+                    "videos": ctx.db.list_youtube_videos(pid),
+                    "curated": ctx.cinema.get_curated_youtube(),
+                    "known_words": ctx.db.get_known_words_map(pid),
+                })
+                return
+
+            if path == "/api/subtitles/search-titles":
+                q = query.get("q", [""])[0]
+                self._send_json(ctx.cinema.search_movie_titles(q))
+                return
+
+            if path == "/api/subtitles/tracks":
+                imdb_id = query.get("imdb_id", [""])[0]
+                kind = query.get("kind", ["movie"])[0]
+                season = int(query.get("season", ["1"])[0] or "1")
+                episode = int(query.get("episode", ["1"])[0] or "1")
+                try:
+                    self._send_json(ctx.cinema.search_movie_subtitles(imdb_id, kind=kind, season=season, episode=episode))
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400)
+                return
+
             # ---- Grammar Academy GET ----
 
             if path == "/api/grammar/topics":
@@ -453,6 +481,27 @@ def make_handler(ctx: AppContext):
                 self._send_json({"error": "Profile not found"}, 404)
                 return
 
+            if path == "/api/dictionary/fast-lookup":
+                word = str(body.get("word") or "")
+                prof = ctx.db.get_profile(pid) or {}
+                res = ctx.dictionary.fast_translate(
+                    word,
+                    preferred_accent=prof.get("voice_accent", "en-US"),
+                    include_dict_meta=bool(body.get("include_dict_meta", True)),
+                )
+                existing = ctx.db.find_word_by_text(word, pid)
+                res["already_in_vocabulary"] = bool(existing)
+                res["existing_word_id"] = existing["id"] if existing else None
+                self._send_json(res)
+                return
+
+            if path == "/api/dictionary/prefetch":
+                words = body.get("words") if isinstance(body.get("words"), list) else []
+                prof = ctx.db.get_profile(pid) or {}
+                translations = ctx.dictionary.prefetch_words(words, preferred_accent=prof.get("voice_accent", "en-US"))
+                self._send_json({"translations": translations, "count": len(translations)})
+                return
+
             if path == "/api/dictionary/lookup":
                 word = body.get("word", "")
                 refresh = bool(body.get("refresh", False))
@@ -476,20 +525,37 @@ def make_handler(ctx: AppContext):
                 if not word_txt or not tr_txt:
                     self._send_json({"error": "Потрібно вказати англійське слово та переклад."}, 400)
                     return
-                examples = [e for e in (body.get("examples") or []) if isinstance(e, dict) and (e.get("en") or "").strip()]
-                # Ensure 3 example sentences automatically if fewer were supplied!
-                if len(examples) < 3:
-                    enriched = ctx.dictionary.lookup_word_details(word_txt)
-                    seen_en = {e["en"].strip().lower() for e in examples}
-                    for ex in enriched.get("examples", []):
-                        if len(examples) >= 3:
-                            break
-                        if ex["en"].strip().lower() not in seen_en:
-                            examples.append(ex)
-                            seen_en.add(ex["en"].strip().lower())
-                body["examples"] = examples[:3]
+                prof = ctx.db.get_profile(pid) or {}
+                accent = prof.get("voice_accent", "en-US")
+                raw_examples = [e for e in (body.get("examples") or []) if isinstance(e, dict) and (e.get("en") or "").strip()]
+                # NEVER block Save button waiting for Tatoeba! Guarantee 3 examples in <1 ms and enrich in background!
+                examples_3, temp_fb_en, needs_bg = ctx.dictionary.ensure_three_examples_instant(
+                    word=word_txt,
+                    translation=tr_txt,
+                    existing_examples=raw_examples,
+                    pos=str(body.get("part_of_speech") or ""),
+                    cefr=str(body.get("cefr") or "B1"),
+                    preferred_accent=accent,
+                )
+                body["examples"] = examples_3
                 word_obj, created = ctx.db.add_word(pid, body)
-                self._send_json({"word": word_obj, "created": created, "profile": ctx.db.get_profile(pid)}, 201 if created else 200)
+                will_enrich = bool(created and (needs_bg or not (word_obj.get("phonetic") or "").strip()))
+                if will_enrich:
+                    ctx.dictionary.enrich_word_in_background(
+                        word_id=word_obj["id"],
+                        word_text=word_obj["word"],
+                        replace_en_set=temp_fb_en,
+                        preferred_accent=accent,
+                    )
+                self._send_json(
+                    {
+                        "word": word_obj,
+                        "created": created,
+                        "enriching_in_background": will_enrich,
+                        "profile": ctx.db.get_profile(pid),
+                    },
+                    201 if created else 200,
+                )
                 return
 
             if path.startswith("/api/packs/") and path.endswith("/install"):
@@ -739,7 +805,15 @@ def make_handler(ctx: AppContext):
                         looked_up_delta=int(body.get("looked_up_delta", 0)),
                         saved_delta=int(body.get("saved_delta", 0)),
                     )
-                    self._send_json({"progress": prog})
+                    reward = None
+                    if body.get("page_turned"):
+                        reward = ctx.db.record_reward_activity(
+                            profile_id=pid,
+                            activity_type="reading",
+                            units=1.0,
+                            note=str(body.get("note") or "Прочитана сторінка книги"),
+                        )
+                    self._send_json({"progress": prog, "reward": reward})
                     return
                 self._send_json({"error": "Invalid book id"}, 400)
                 return
@@ -795,7 +869,68 @@ def make_handler(ctx: AppContext):
                 acc = correct / total
                 xp_gain = correct * 8 + (15 if acc >= 0.8 and total >= 3 else 0)
                 prof = ctx.db.award_discovery_xp(pid, xp_gain)
-                self._send_json({"xp_earned": xp_gain, "profile": prof})
+                reward = None
+                if correct > 0:
+                    reward = ctx.db.record_reward_activity(
+                        profile_id=pid,
+                        activity_type="discovery",
+                        units=float(correct),
+                        note=f"Вікторина: {correct}/{total} правильних",
+                    )
+                self._send_json({"xp_earned": xp_gain, "reward": reward, "profile": prof})
+                return
+
+            # ---- YouTube Cinema & Subtitles POST ----
+
+            if path == "/api/cinema/youtube/load":
+                url_or_id = str(body.get("url") or body.get("video_id") or "")
+                force = bool(body.get("force_refresh", False))
+                try:
+                    res = ctx.cinema.load_youtube_video(url_or_id, pid, force_refresh=force)
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400)
+                    return
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 502)
+                    return
+                self._send_json(res)
+                return
+
+            if path == "/api/cinema/youtube/progress":
+                vid = str(body.get("video_id") or "").strip()
+                if not vid:
+                    self._send_json({"error": "video_id required"}, 400)
+                    return
+                prog = ctx.db.save_youtube_progress(
+                    profile_id=pid,
+                    video_id=vid,
+                    current_sec=float(body.get("current_sec", 0.0) or 0.0),
+                    subtitle_mode=str(body.get("subtitle_mode") or "peek"),
+                    saved_delta=int(body.get("saved_delta", 0) or 0),
+                )
+                self._send_json({"progress": prog})
+                return
+
+            if path == "/api/cinema/translate-line":
+                res = ctx.cinema.translate_subtitle_line(str(body.get("text") or ""))
+                self._send_json(res)
+                return
+
+            if path == "/api/subtitles/fetch":
+                raw_text = body.get("raw_text")
+                sub_url = str(body.get("url") or "").strip()
+                try:
+                    if isinstance(raw_text, str) and raw_text.strip():
+                        cues = parse_srt_vtt_cues(raw_text)
+                        self._send_json({"cues": cues, "count": len(cues)})
+                    elif sub_url:
+                        self._send_json(ctx.cinema.fetch_subtitle_cues(sub_url))
+                    else:
+                        self._send_json({"error": "Потрібно передати url або raw_text"}, 400)
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400)
+                except Exception as exc:
+                    self._send_json({"error": f"Не вдалося завантажити субтитри: {exc}"}, 502)
                 return
 
             # ---- Grammar Academy POST ----
@@ -823,11 +958,20 @@ def make_handler(ctx: AppContext):
                 return
 
             if path == "/api/grammar/check-sentence":
+                sent_str = str(body.get("sentence") or "").strip()
                 res = ctx.grammar.check_sentence(
-                    sentence=str(body.get("sentence") or ""),
+                    sentence=sent_str,
                     topic_id=str(body.get("topic_id") or ""),
                     include_ai=bool(body.get("include_ai", True)),
                 )
+                if not res.get("error") and len(sent_str.split()) >= 4 and len(res.get("issues") or []) == 0:
+                    res["reward"] = ctx.db.record_reward_activity(
+                        profile_id=pid,
+                        activity_type="grammar",
+                        units=1.0,
+                        raw_uah=2.0,
+                        note="Власне речення без помилок",
+                    )
                 self._send_json(res, 400 if res.get("error") else 200)
                 return
 
@@ -835,6 +979,29 @@ def make_handler(ctx: AppContext):
                 results = body.get("results") or []
                 res = ctx.db.record_grammar_session(pid, results)
                 self._send_json(res)
+                return
+
+            # ---- Activity Rewards & Balance Payouts ----
+
+            if path == "/api/activity/track":
+                atype = str(body.get("activity_type") or "").strip()
+                if atype not in ("video", "discovery", "reading"):
+                    self._send_json({"error": "Непідтримуваний тип активності"}, 400)
+                    return
+                units = max(0.25, min(3.0, float(body.get("units", 1.0) or 1.0)))
+                note = str(body.get("note") or "").strip()
+                res = ctx.db.record_reward_activity(profile_id=pid, activity_type=atype, units=units, note=note)
+                self._send_json(res)
+                return
+
+            if path == "/api/rewards/redeem":
+                try:
+                    amt = float(body.get("amount_uah") or 0.0)
+                    note = str(body.get("note") or "").strip()
+                    res = ctx.db.redeem_reward_balance(profile_id=pid, amount_uah=amt, note=note)
+                    self._send_json(res)
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400)
                 return
 
             self._send_json({"error": "Endpoint not found"}, 404)
@@ -907,6 +1074,15 @@ def make_handler(ctx: AppContext):
             if path == "/api/game/active":
                 ctx.db.clear_active_game(pid)
                 self._send_json({"ok": True})
+                return
+
+            if path.startswith("/api/cinema/youtube/"):
+                vid = path.split("/")[-1].strip()
+                if not vid:
+                    self._send_json({"error": "Invalid video id"}, 400)
+                    return
+                ok = ctx.db.delete_youtube_video(vid)
+                self._send_json({"deleted": ok}, 200 if ok else 404)
                 return
 
             if path.startswith("/api/books/"):

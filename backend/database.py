@@ -45,6 +45,80 @@ LEVEL_RANKS: list[tuple[int, str]] = [
     (45, "Легенда англійської"),
 ]
 
+# Test Economy ("Баланс смаколиків", в гривнях ₴):
+# Effort-weighted rates + per-category daily caps so heavy active learning pays the most
+# while easy/passive activities (video, facts/news, word adding) stay gently capped.
+REWARD_ACTIVITIES: list[dict[str, Any]] = [
+    {
+        "id": "words_study",
+        "label": "Вивчення слів",
+        "short_label": "Слова",
+        "icon": "🎮",
+        "color": "#5b4ee6",
+        "unit_uah": 1.0,
+        "daily_cap_uah": 45.0,
+        "rate_desc": "1 ₴ / правильна відповідь + 5 ₴ за сесію",
+        "effort": "Високе навантаження",
+    },
+    {
+        "id": "grammar",
+        "label": "Граматика",
+        "short_label": "Граматика",
+        "icon": "🎓",
+        "color": "#10b981",
+        "unit_uah": 1.5,
+        "daily_cap_uah": 30.0,
+        "rate_desc": "1.50 ₴ / вправа · 2 ₴ / чисте речення",
+        "effort": "Високе навантаження",
+    },
+    {
+        "id": "reading",
+        "label": "Читання книг",
+        "short_label": "Книги",
+        "icon": "📖",
+        "color": "#f59e0b",
+        "unit_uah": 1.5,
+        "daily_cap_uah": 25.0,
+        "rate_desc": "1.50 ₴ / прочитана сторінка (≥15 с)",
+        "effort": "Середнє навантаження",
+    },
+    {
+        "id": "words_add",
+        "label": "Додавання слів",
+        "short_label": "Додавання",
+        "icon": "✨",
+        "color": "#ec4899",
+        "unit_uah": 1.0,
+        "daily_cap_uah": 15.0,
+        "rate_desc": "1 ₴ / нове слово у словник",
+        "effort": "Легке (ліміт 15 слів/день)",
+    },
+    {
+        "id": "discovery",
+        "label": "Новини / Відкриття",
+        "short_label": "Новини",
+        "icon": "💡",
+        "color": "#0ea5e9",
+        "unit_uah": 0.5,
+        "daily_cap_uah": 12.0,
+        "rate_desc": "0.50 ₴ / вікторина, факти, прислів'я",
+        "effort": "Легке (відпочинок)",
+    },
+    {
+        "id": "video",
+        "label": "Перегляд відео",
+        "short_label": "Відео",
+        "icon": "🎬",
+        "color": "#8b5cf6",
+        "unit_uah": 1.0,
+        "daily_cap_uah": 15.0,
+        "rate_desc": "1 ₴ / 5 хв активного перегляду (12 ₴/год)",
+        "effort": "Легке / пасивне",
+    },
+]
+
+REWARD_ACTIVITY_MAP: dict[str, dict[str, Any]] = {a["id"]: a for a in REWARD_ACTIVITIES}
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -294,6 +368,43 @@ class Database:
                     next_review_at TEXT,
                     PRIMARY KEY (profile_id, topic_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS youtube_videos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    video_id TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL DEFAULT '',
+                    channel TEXT NOT NULL DEFAULT '',
+                    duration_sec INTEGER NOT NULL DEFAULT 0,
+                    thumbnail_url TEXT NOT NULL DEFAULT '',
+                    cues_json TEXT NOT NULL DEFAULT '[]',
+                    uk_cues_json TEXT NOT NULL DEFAULT '[]',
+                    caption_source TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS youtube_progress (
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    video_id TEXT NOT NULL,
+                    current_sec REAL NOT NULL DEFAULT 0.0,
+                    words_saved INTEGER NOT NULL DEFAULT 0,
+                    subtitle_mode TEXT NOT NULL DEFAULT 'peek',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, video_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS activity_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    study_date TEXT NOT NULL,
+                    activity_type TEXT NOT NULL,
+                    units REAL NOT NULL DEFAULT 1.0,
+                    amount_uah REAL NOT NULL DEFAULT 0.0,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_activity_ledger_prof_date
+                    ON activity_ledger(profile_id, study_date, activity_type);
                 """
             )
             self._migrate_schema_conn(conn)
@@ -776,6 +887,13 @@ class Database:
                 (profile_id, today),
             )
             conn.execute("UPDATE profiles SET xp = xp + 10, sparks = sparks + 5 WHERE id = ?", (profile_id,))
+            self._record_reward_conn(
+                conn,
+                profile_id=profile_id,
+                activity_type="words_add",
+                units=1.0,
+                note=f"Додано слово: {(data.get('word') or '').strip()}",
+            )
         self.evaluate_achievements(profile_id)
         word_obj = self.get_word(wid, profile_id)
         return word_obj, True  # type: ignore[return-value]
@@ -1006,6 +1124,14 @@ class Database:
             )
 
             self._touch_streak_conn(conn, profile_id, today, xp_delta=int(xp_earned), sparks_delta=(3 if is_correct else 0))
+            if is_correct:
+                self._record_reward_conn(
+                    conn,
+                    profile_id=profile_id,
+                    activity_type="words_study",
+                    units=1.0,
+                    note=f"Правильна відповідь ({game_mode})",
+                )
 
         return {
             "leveled_up_word": new_srs["mastery_level"] > prev_mastery,
@@ -1118,6 +1244,15 @@ class Database:
                 (profile_id, today, bonus_xp, duration),
             )
             self._touch_streak_conn(conn, profile_id, today, xp_delta=bonus_xp, sparks_delta=sparks_earned, seconds_delta=duration)
+            if total_rounds >= 4 and (correct_rounds / max(1, total_rounds)) >= 0.6:
+                self._record_reward_conn(
+                    conn,
+                    profile_id=profile_id,
+                    activity_type="words_study",
+                    units=1.0,
+                    raw_uah=5.0,
+                    note=f"Бонус за сесію ({correct_rounds}/{total_rounds})",
+                )
 
         newly_unlocked = self.evaluate_achievements(profile_id)
         profile = self.get_profile(profile_id)
@@ -1521,6 +1656,7 @@ class Database:
             "duo_leaderboard": duo_board,
             "word_of_the_day": wotd,
             "achievements": self.list_achievements(profile_id),
+            "activity_rewards": self.get_activity_rewards_summary(profile_id),
         }
 
     # ---------------- Active (Paused / Resumable) Game Sessions ----------------
@@ -1919,11 +2055,497 @@ class Database:
 
         xp_earned = total_correct * 6 + (15 if total_items >= 4 and (total_correct / max(1, total_items)) >= 0.8 else 0)
         prof = self.award_discovery_xp(profile_id, xp_earned)
+        reward = None
+        if total_correct > 0:
+            reward = self.record_reward_activity(
+                profile_id=profile_id,
+                activity_type="grammar",
+                units=float(total_correct),
+                note=f"Граматика: {total_correct}/{total_items} правильних",
+            )
         return {
             "xp_earned": xp_earned,
             "total_items": total_items,
             "total_correct": total_correct,
             "accuracy_pct": round((total_correct / max(1, total_items)) * 100) if total_items else 0,
+            "reward": reward,
             "profile": prof,
             "progress_map": self.get_grammar_progress_map(profile_id),
+        }
+
+    # ------------------------------------------------------------------
+    # Background Word Enrichment (Non-destructive)
+    # ------------------------------------------------------------------
+
+    def enrich_word_missing_fields(
+        self,
+        word_id: int,
+        enriched: dict[str, Any],
+        replace_en_set: set[str] | None = None,
+        context_en: str = "",
+        context_uk: str = "",
+    ) -> bool:
+        """Safely fills empty metadata & upgrades temporary fallback examples in background."""
+        now = utc_now_iso()
+        repl_low = {s.strip().lower() for s in (replace_en_set or set()) if s}
+        ctx_low = (context_en or "").strip().lower()
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM words WHERE id = ?", (word_id,)).fetchone()
+            if not row:
+                return False
+
+            updates: list[str] = []
+            vals: list[Any] = []
+
+            def maybe_fill_str(col: str, key: str) -> None:
+                cur_val = (row[col] or "").strip()
+                new_val = str(enriched.get(key) or "").strip()
+                if not cur_val and new_val:
+                    updates.append(f"{col} = ?")
+                    vals.append(new_val)
+
+            maybe_fill_str("phonetic", "phonetic")
+            maybe_fill_str("audio_url", "audio_url")
+            maybe_fill_str("definition_en", "definition_en")
+            if not (row["part_of_speech"] or "").strip() or row["part_of_speech"] == "word":
+                new_pos = str(enriched.get("part_of_speech") or "").strip()
+                if new_pos and new_pos != "word":
+                    updates.append("part_of_speech = ?")
+                    vals.append(new_pos)
+            if enriched.get("cefr") and (row["cefr"] or "") in ("", "B1"):
+                updates.append("cefr = ?")
+                vals.append(str(enriched["cefr"]).strip())
+
+            try:
+                cur_alts = json.loads(row["alt_translations_json"] or "[]")
+            except Exception:
+                cur_alts = []
+            if not cur_alts and enriched.get("alt_translations"):
+                updates.append("alt_translations_json = ?")
+                vals.append(json.dumps(enriched["alt_translations"][:6], ensure_ascii=False))
+
+            try:
+                cur_vars = json.loads(row["spelling_variants_json"] or "[]")
+            except Exception:
+                cur_vars = []
+            if not cur_vars and enriched.get("spelling_variants"):
+                updates.append("spelling_variants_json = ?")
+                vals.append(json.dumps(enriched["spelling_variants"][:6], ensure_ascii=False))
+
+            if updates:
+                updates.append("updated_at = ?")
+                vals.append(now)
+                vals.append(word_id)
+                conn.execute(f"UPDATE words SET {', '.join(updates)} WHERE id = ?", vals)
+
+            # Upgrade temporary fallback examples & fill missing Ukrainian translation of context sentence
+            cur_ex_rows = conn.execute(
+                "SELECT id, position, sentence_en, sentence_uk FROM word_examples WHERE word_id = ? ORDER BY position ASC",
+                (word_id,),
+            ).fetchall()
+            kept: list[dict[str, str]] = []
+            for r in cur_ex_rows:
+                en = (r["sentence_en"] or "").strip()
+                uk = (r["sentence_uk"] or "").strip()
+                en_l = en.lower()
+                if en_l in repl_low:
+                    continue
+                if ctx_low and en_l == ctx_low and not uk and context_uk:
+                    uk = context_uk.strip()
+                if en:
+                    kept.append({"en": en, "uk": uk})
+
+            seen_en = {e["en"].lower() for e in kept}
+            for ex in (enriched.get("examples") or []):
+                if len(kept) >= 3:
+                    break
+                en = (ex.get("en") or "").strip()
+                uk = (ex.get("uk") or "").strip()
+                if en and en.lower() not in seen_en:
+                    kept.append({"en": en, "uk": uk})
+                    seen_en.add(en.lower())
+
+            if kept:
+                conn.execute("DELETE FROM word_examples WHERE word_id = ?", (word_id,))
+                for idx, ex in enumerate(kept[:3]):
+                    conn.execute(
+                        "INSERT INTO word_examples (word_id, position, sentence_en, sentence_uk) VALUES (?, ?, ?, ?)",
+                        (word_id, idx, ex["en"], ex["uk"]),
+                    )
+            return True
+
+    # ------------------------------------------------------------------
+    # YouTube Cinema History & Progress
+    # ------------------------------------------------------------------
+
+    def upsert_youtube_video(self, payload: dict[str, Any]) -> dict[str, Any]:
+        vid = str(payload.get("video_id") or "").strip()
+        now = utc_now_iso()
+        cues = payload.get("cues") or []
+        uk_cues = payload.get("uk_cues") or []
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO youtube_videos (
+                    video_id, title, channel, duration_sec, thumbnail_url,
+                    cues_json, uk_cues_json, caption_source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(video_id) DO UPDATE SET
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE youtube_videos.title END,
+                    channel = CASE WHEN excluded.channel != '' THEN excluded.channel ELSE youtube_videos.channel END,
+                    duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE youtube_videos.duration_sec END,
+                    thumbnail_url = CASE WHEN excluded.thumbnail_url != '' THEN excluded.thumbnail_url ELSE youtube_videos.thumbnail_url END,
+                    cues_json = CASE WHEN excluded.cues_json != '[]' THEN excluded.cues_json ELSE youtube_videos.cues_json END,
+                    uk_cues_json = CASE WHEN excluded.uk_cues_json != '[]' THEN excluded.uk_cues_json ELSE youtube_videos.uk_cues_json END,
+                    caption_source = CASE WHEN excluded.caption_source != '' THEN excluded.caption_source ELSE youtube_videos.caption_source END
+                """,
+                (
+                    vid,
+                    str(payload.get("title") or "").strip(),
+                    str(payload.get("channel") or "").strip(),
+                    int(payload.get("duration_sec") or 0),
+                    str(payload.get("thumbnail_url") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg").strip(),
+                    json.dumps(cues, ensure_ascii=False),
+                    json.dumps(uk_cues, ensure_ascii=False),
+                    str(payload.get("caption_source") or "").strip(),
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM youtube_videos WHERE video_id = ?", (vid,)).fetchone()
+        return self._row_to_yt(row) if row else {}
+
+    def _row_to_yt(self, row: sqlite3.Row, include_cues: bool = True) -> dict[str, Any]:
+        d = dict(row)
+        if include_cues:
+            try:
+                d["cues"] = json.loads(d.pop("cues_json", "[]") or "[]")
+            except Exception:
+                d["cues"] = []
+            try:
+                d["uk_cues"] = json.loads(d.pop("uk_cues_json", "[]") or "[]")
+            except Exception:
+                d["uk_cues"] = []
+        else:
+            d.pop("cues_json", None)
+            d.pop("uk_cues_json", None)
+        return d
+
+    def get_youtube_video(self, video_id: str, profile_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT v.*,
+                       COALESCE(p.current_sec, 0.0) AS current_sec,
+                       COALESCE(p.words_saved, 0) AS words_saved,
+                       COALESCE(p.subtitle_mode, 'peek') AS subtitle_mode,
+                       p.updated_at AS last_watched_at
+                FROM youtube_videos v
+                LEFT JOIN youtube_progress p
+                    ON p.video_id = v.video_id AND p.profile_id = ?
+                WHERE v.video_id = ?
+                """,
+                (profile_id, video_id),
+            ).fetchone()
+        return self._row_to_yt(row, include_cues=True) if row else None
+
+    def list_youtube_videos(self, profile_id: int, limit: int = 30) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT v.id, v.video_id, v.title, v.channel, v.duration_sec, v.thumbnail_url,
+                       v.caption_source, v.created_at,
+                       COALESCE(p.current_sec, 0.0) AS current_sec,
+                       COALESCE(p.words_saved, 0) AS words_saved,
+                       COALESCE(p.subtitle_mode, 'peek') AS subtitle_mode,
+                       p.updated_at AS last_watched_at
+                FROM youtube_videos v
+                LEFT JOIN youtube_progress p
+                    ON p.video_id = v.video_id AND p.profile_id = ?
+                ORDER BY COALESCE(p.updated_at, v.created_at) DESC
+                LIMIT ?
+                """,
+                (profile_id, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_youtube_progress(
+        self,
+        profile_id: int,
+        video_id: str,
+        current_sec: float = 0.0,
+        subtitle_mode: str = "peek",
+        saved_delta: int = 0,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO youtube_progress (profile_id, video_id, current_sec, words_saved, subtitle_mode, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id, video_id) DO UPDATE SET
+                    current_sec = CASE WHEN excluded.current_sec > 0 THEN excluded.current_sec ELSE youtube_progress.current_sec END,
+                    words_saved = youtube_progress.words_saved + ?,
+                    subtitle_mode = COALESCE(NULLIF(excluded.subtitle_mode, ''), youtube_progress.subtitle_mode),
+                    updated_at = excluded.updated_at
+                """,
+                (profile_id, video_id, float(current_sec or 0.0), max(0, int(saved_delta)), subtitle_mode, now, max(0, int(saved_delta))),
+            )
+            row = conn.execute(
+                "SELECT * FROM youtube_progress WHERE profile_id = ? AND video_id = ?",
+                (profile_id, video_id),
+            ).fetchone()
+        return dict(row) if row else {}
+
+    def delete_youtube_video(self, video_id: str) -> bool:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM youtube_progress WHERE video_id = ?", (video_id,))
+            cur = conn.execute("DELETE FROM youtube_videos WHERE video_id = ?", (video_id,))
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Activity Rewards Ledger ("Баланс смаколиків", в гривнях ₴)
+    # ------------------------------------------------------------------
+
+    def _record_reward_conn(
+        self,
+        conn: sqlite3.Connection,
+        profile_id: int,
+        activity_type: str,
+        units: float = 1.0,
+        raw_uah: float | None = None,
+        note: str = "",
+        study_date: str | None = None,
+    ) -> dict[str, Any]:
+        meta = REWARD_ACTIVITY_MAP.get(activity_type)
+        if not meta:
+            return {"credited_uah": 0.0, "capped": False, "today_cat_uah": 0.0, "cap_uah": 0.0}
+        d_str = study_date or local_today_str()
+        u = max(0.0, float(units or 0.0))
+        want_uah = round(float(raw_uah) if raw_uah is not None else (u * float(meta["unit_uah"])), 2)
+        cap = float(meta["daily_cap_uah"])
+
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount_uah), 0.0) AS s FROM activity_ledger WHERE profile_id = ? AND study_date = ? AND activity_type = ?",
+            (profile_id, d_str, activity_type),
+        ).fetchone()
+        already_today = float(row["s"] or 0.0)
+        remaining = max(0.0, round(cap - already_today, 2))
+        credited = round(min(max(0.0, want_uah), remaining), 2)
+        capped = credited < want_uah
+
+        conn.execute(
+            """
+            INSERT INTO activity_ledger (profile_id, study_date, activity_type, units, amount_uah, note, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (profile_id, d_str, activity_type, u, credited, (note or "")[:140], utc_now_iso()),
+        )
+        return {
+            "activity_type": activity_type,
+            "credited_uah": credited,
+            "capped": capped,
+            "today_cat_uah": round(already_today + credited, 2),
+            "cap_uah": cap,
+        }
+
+    def record_reward_activity(
+        self,
+        profile_id: int,
+        activity_type: str,
+        units: float = 1.0,
+        raw_uah: float | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        with self.connect() as conn:
+            res = self._record_reward_conn(
+                conn,
+                profile_id=profile_id,
+                activity_type=activity_type,
+                units=units,
+                raw_uah=raw_uah,
+                note=note,
+            )
+            bal_row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN activity_type != 'redeem' THEN amount_uah ELSE 0 END), 0.0) AS earned,
+                    COALESCE(SUM(CASE WHEN activity_type = 'redeem' THEN amount_uah ELSE 0 END), 0.0) AS redeemed
+                FROM activity_ledger WHERE profile_id = ?
+                """,
+                (profile_id,),
+            ).fetchone()
+        bal = round(max(0.0, float(bal_row["earned"] or 0.0) - float(bal_row["redeemed"] or 0.0)), 2)
+        res["balance_uah"] = bal
+        return res
+
+    def redeem_reward_balance(self, profile_id: int, amount_uah: float, note: str = "") -> dict[str, Any]:
+        amt = round(float(amount_uah or 0.0), 2)
+        if amt <= 0:
+            raise ValueError("Сума списання має бути більшою за 0 ₴")
+        with self.connect() as conn:
+            bal_row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN activity_type != 'redeem' THEN amount_uah ELSE 0 END), 0.0) AS earned,
+                    COALESCE(SUM(CASE WHEN activity_type = 'redeem' THEN amount_uah ELSE 0 END), 0.0) AS redeemed
+                FROM activity_ledger WHERE profile_id = ?
+                """,
+                (profile_id,),
+            ).fetchone()
+            current_bal = round(max(0.0, float(bal_row["earned"] or 0.0) - float(bal_row["redeemed"] or 0.0)), 2)
+            if amt > current_bal + 0.001:
+                raise ValueError(f"На балансі лише {current_bal:.2f} ₴ — не можна списати {amt:.2f} ₴")
+            conn.execute(
+                """
+                INSERT INTO activity_ledger (profile_id, study_date, activity_type, units, amount_uah, note, created_at)
+                VALUES (?, ?, 'redeem', 1.0, ?, ?, ?)
+                """,
+                (profile_id, local_today_str(), amt, (note or "Смаколики 🍬")[:140], utc_now_iso()),
+            )
+            new_bal = round(max(0.0, current_bal - amt), 2)
+        return {"ok": True, "redeemed_uah": amt, "balance_uah": new_bal}
+
+    def get_activity_rewards_summary(self, profile_id: int) -> dict[str, Any]:
+        today = date.today()
+        today_str = today.isoformat()
+        start_30 = (today - timedelta(days=29)).isoformat()
+        start_7 = (today - timedelta(days=6)).isoformat()
+        type_ids = [a["id"] for a in REWARD_ACTIVITIES]
+
+        with self.connect() as conn:
+            totals_row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN activity_type != 'redeem' THEN amount_uah ELSE 0 END), 0.0) AS earned,
+                    COALESCE(SUM(CASE WHEN activity_type = 'redeem' THEN amount_uah ELSE 0 END), 0.0) AS redeemed,
+                    COALESCE(SUM(CASE WHEN activity_type != 'redeem' AND study_date = ? THEN amount_uah ELSE 0 END), 0.0) AS today_earned
+                FROM activity_ledger WHERE profile_id = ?
+                """,
+                (today_str, profile_id),
+            ).fetchone()
+
+            # Per-day & per-type breakdown for last 30 days
+            d_rows = conn.execute(
+                """
+                SELECT study_date, activity_type,
+                       COALESCE(SUM(amount_uah), 0.0) AS uah,
+                       COALESCE(SUM(units), 0.0) AS units
+                FROM activity_ledger
+                WHERE profile_id = ? AND study_date >= ? AND activity_type != 'redeem'
+                GROUP BY study_date, activity_type
+                """,
+                (profile_id, start_30),
+            ).fetchall()
+
+            # All-time per-type totals
+            all_rows = conn.execute(
+                """
+                SELECT activity_type,
+                       COALESCE(SUM(amount_uah), 0.0) AS uah,
+                       COALESCE(SUM(units), 0.0) AS units
+                FROM activity_ledger
+                WHERE profile_id = ? AND activity_type != 'redeem'
+                GROUP BY activity_type
+                """,
+                (profile_id,),
+            ).fetchall()
+
+            recent_redeems = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, study_date, amount_uah, note, created_at FROM activity_ledger WHERE profile_id = ? AND activity_type = 'redeem' ORDER BY id DESC LIMIT 12",
+                    (profile_id,),
+                ).fetchall()
+            ]
+
+            recent_events = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, study_date, activity_type, units, amount_uah, note, created_at FROM activity_ledger WHERE profile_id = ? AND activity_type != 'redeem' ORDER BY id DESC LIMIT 15",
+                    (profile_id,),
+                ).fetchall()
+            ]
+
+        day_map: dict[str, dict[str, tuple[float, float]]] = {}
+        for r in d_rows:
+            day_map.setdefault(r["study_date"], {})[r["activity_type"]] = (
+                round(float(r["uah"] or 0.0), 2),
+                round(float(r["units"] or 0.0), 2),
+            )
+
+        all_map: dict[str, tuple[float, float]] = {
+            r["activity_type"]: (round(float(r["uah"] or 0.0), 2), round(float(r["units"] or 0.0), 2))
+            for r in all_rows
+        }
+
+        daily_30: list[dict[str, Any]] = []
+        cat_week_uah = {t: 0.0 for t in type_ids}
+        cat_week_units = {t: 0.0 for t in type_ids}
+        cat_month_uah = {t: 0.0 for t in type_ids}
+        cat_month_units = {t: 0.0 for t in type_ids}
+        cat_today_uah = {t: 0.0 for t in type_ids}
+
+        for offset in range(29, -1, -1):
+            d_obj = today - timedelta(days=offset)
+            d_str = d_obj.isoformat()
+            dm = day_map.get(d_str, {})
+            by_type: dict[str, float] = {}
+            units_by_type: dict[str, float] = {}
+            day_tot = 0.0
+            for t in type_ids:
+                u_val, cnt_val = dm.get(t, (0.0, 0.0))
+                by_type[t] = u_val
+                units_by_type[t] = cnt_val
+                day_tot += u_val
+                cat_month_uah[t] += u_val
+                cat_month_units[t] += cnt_val
+                if d_str >= start_7:
+                    cat_week_uah[t] += u_val
+                    cat_week_units[t] += cnt_val
+                if d_str == today_str:
+                    cat_today_uah[t] += u_val
+            daily_30.append(
+                {
+                    "date": d_str,
+                    "label": d_obj.strftime("%d.%m"),
+                    "total_uah": round(day_tot, 2),
+                    "by_type": by_type,
+                    "units_by_type": units_by_type,
+                }
+            )
+
+        categories: list[dict[str, Any]] = []
+        for meta in REWARD_ACTIVITIES:
+            tid = meta["id"]
+            all_u, all_cnt = all_map.get(tid, (0.0, 0.0))
+            categories.append(
+                {
+                    **meta,
+                    "today_uah": round(cat_today_uah[tid], 2),
+                    "week_uah": round(cat_week_uah[tid], 2),
+                    "month_uah": round(cat_month_uah[tid], 2),
+                    "all_uah": round(all_u, 2),
+                    "week_units": round(cat_week_units[tid], 1),
+                    "month_units": round(cat_month_units[tid], 1),
+                    "all_units": round(all_cnt, 1),
+                }
+            )
+
+        earned = round(float(totals_row["earned"] or 0.0), 2)
+        redeemed = round(float(totals_row["redeemed"] or 0.0), 2)
+        today_earned = round(float(totals_row["today_earned"] or 0.0), 2)
+        balance = round(max(0.0, earned - redeemed), 2)
+        daily_max = round(sum(float(a["daily_cap_uah"]) for a in REWARD_ACTIVITIES), 2)
+
+        return {
+            "currency": "₴",
+            "balance_uah": balance,
+            "total_earned_uah": earned,
+            "total_redeemed_uah": redeemed,
+            "today_earned_uah": today_earned,
+            "daily_max_possible_uah": daily_max,
+            "categories": categories,
+            "daily_30": daily_30,
+            "recent_redeems": recent_redeems,
+            "recent_events": recent_events,
         }

@@ -67,6 +67,16 @@ export const api = {
   installPack: (packId, isShared = true) => request(`/api/packs/${packId}/install`, { method: 'POST', body: { is_shared: isShared } }),
 
   suggestSpellings: (query) => request(`/api/dictionary/suggest?q=${encodeURIComponent(query)}`),
+  fastLookupWord: (word, includeDictMeta = true) =>
+    request('/api/dictionary/fast-lookup', {
+      method: 'POST',
+      body: { word, include_dict_meta: includeDictMeta },
+    }),
+  prefetchWords: (words) =>
+    request('/api/dictionary/prefetch', {
+      method: 'POST',
+      body: { words },
+    }),
   lookupWord: (word, refresh = false, excludeSentences = []) =>
     request('/api/dictionary/lookup', {
       method: 'POST',
@@ -129,6 +139,23 @@ export const api = {
     request('/api/discover/trivia/complete', { method: 'POST', body: { correct, total } }),
 
   getVideoClips: (word) => request(`/api/video-clips?word=${encodeURIComponent(word)}`),
+
+  // YouTube Cinema (Interactive Subtitles + Peek Mode)
+  listYoutubeVideos: () => request('/api/cinema/youtube'),
+  loadYoutubeVideo: (url, forceRefresh = false) =>
+    request('/api/cinema/youtube/load', { method: 'POST', body: { url, force_refresh: forceRefresh } }),
+  saveYoutubeProgress: (payload) =>
+    request('/api/cinema/youtube/progress', { method: 'POST', body: payload }),
+  deleteYoutubeVideo: (videoId) =>
+    request(`/api/cinema/youtube/${encodeURIComponent(videoId)}`, { method: 'DELETE' }),
+  translateSubtitleLine: (text) =>
+    request('/api/cinema/translate-line', { method: 'POST', body: { text } }),
+
+  // Activity Rewards & Treats Balance
+  trackActivity: (activityType, units = 1.0, note = '') =>
+    request('/api/activity/track', { method: 'POST', body: { activity_type: activityType, units, note } }),
+  redeemRewards: (amountUah, note = '') =>
+    request('/api/rewards/redeem', { method: 'POST', body: { amount_uah: amountUah, note } }),
 
   // Grammar Academy (A1-C1 Rules, Procedural Generator, LanguageTool & Optional AI Tutor)
   listGrammarTopics: () => request('/api/grammar/topics'),

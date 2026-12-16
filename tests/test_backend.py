@@ -539,6 +539,114 @@ class LexiQuestTestSuite(unittest.TestCase):
                 self.assertNotIn(b"SECRET_VF_123", raw)
                 self.assertNotIn(b"SECRET_AI_456", raw)
 
+    def test_08_fast_translate_background_save_youtube_and_kinogo_subtitles(self):
+        # 1) Verify Chrome extension manifest & files exist and are valid JSON
+        ext_dir = APP_ROOT / "extension"
+        manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["manifest_version"], 3)
+        self.assertTrue((ext_dir / "background.js").exists())
+        self.assertTrue((ext_dir / "content.js").exists())
+        self.assertTrue((ext_dir / "popup.html").exists())
+
+        # 2) HTTP API E2E for fast lookup, prefetch, non-blocking save, YouTube Cinema, and Kinogo subtitle search
+        server, _ = create_server(APP_ROOT, port=0, host="127.0.0.1", db_path=self.db_path)
+        port = server.server_address[1]
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+
+            def call(method, path, payload=None):
+                data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                req = urllib.request.Request(base + path, data=data, method=method, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+
+            # Fast lookup (< 1s)
+            st, fl = call("POST", "/api/dictionary/fast-lookup", {"word": "resilience"})
+            self.assertEqual(st, 200)
+            self.assertTrue(fl["translation"])
+
+            # Batch prefetch
+            st, pf = call("POST", "/api/dictionary/prefetch", {"words": ["clarity", "momentum", "vivid"]})
+            self.assertEqual(st, 200)
+            self.assertGreaterEqual(pf["count"], 3)
+
+            # Non-blocking Save BEFORE examples finish loading -> immediate 201 + 3 examples!
+            st, saved = call("POST", "/api/words", {
+                "word": "eloquence",
+                "translation": "красномовність",
+                "examples": [],
+                "is_shared": True,
+            })
+            self.assertEqual(st, 201)
+            self.assertEqual(len(saved["word"]["examples"]), 3)
+            self.assertTrue(saved.get("enriching_in_background"))
+
+            # YouTube Cinema: load video + extract real timestamped captions + save progress + delete
+            st, yt = call("POST", "/api/cinema/youtube/load", {"url": "https://www.youtube.com/watch?v=UF8uR6Z6KLc"})
+            self.assertEqual(st, 200)
+            self.assertEqual(yt["video"]["video_id"], "UF8uR6Z6KLc")
+            self.assertGreater(len(yt["video"]["cues"]), 20)
+
+            st, pr = call("POST", "/api/cinema/youtube/progress", {
+                "video_id": "UF8uR6Z6KLc",
+                "current_sec": 42.5,
+                "subtitle_mode": "peek",
+            })
+            self.assertEqual(st, 200)
+            self.assertAlmostEqual(pr["progress"]["current_sec"], 42.5, places=1)
+
+            st, ln = call("POST", "/api/cinema/translate-line", {"text": "Stay hungry, stay foolish."})
+            self.assertEqual(st, 200)
+            self.assertTrue(ln["uk"])
+
+            st, dl = call("DELETE", "/api/cinema/youtube/UF8uR6Z6KLc")
+            self.assertEqual(st, 200)
+            self.assertTrue(dl["deleted"])
+
+            # Kinogo Subtitle Search: Cyrillic title -> English IMDb match + OpenSubtitles tracks + raw SRT parse!
+            st, titles = call("GET", "/api/subtitles/search-titles?q=%D0%9D%D0%B0%D1%87%D0%B0%D0%BB%D0%BE")
+            self.assertEqual(st, 200)
+            self.assertGreater(len(titles["results"]), 0)
+
+            st, tracks = call("GET", "/api/subtitles/tracks?imdb_id=tt1375666&kind=movie")
+            self.assertEqual(st, 200)
+            self.assertGreater(len(tracks["en"]), 0)
+
+            st, parsed = call("POST", "/api/subtitles/fetch", {
+                "raw_text": "1\n00:00:01,000 --> 00:00:03,500\nYou mustn't be afraid to dream a little bigger.\n"
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(parsed["count"], 1)
+            self.assertIn("dream a little bigger", parsed["cues"][0]["text"])
+
+            # 3) Activity Rewards & Treats Balance: track video, verify daily cap, redeem balance & stats chart payload
+            st, tr1 = call("POST", "/api/activity/track", {"activity_type": "video", "units": 2.0, "note": "YouTube test"})
+            self.assertEqual(st, 200)
+            self.assertAlmostEqual(tr1["credited_uah"], 2.0, places=2)
+
+            # Hammer video cap (15 UAH/day) -> must never exceed 15 UAH/day!
+            for _ in range(8):
+                call("POST", "/api/activity/track", {"activity_type": "video", "units": 3.0, "note": "Farm check"})
+            st, st_after = call("GET", "/api/stats")
+            self.assertEqual(st, 200)
+            ar = st_after["activity_rewards"]
+            vid_cat = next(c for c in ar["categories"] if c["id"] == "video")
+            self.assertAlmostEqual(vid_cat["today_uah"], 15.0, places=2)
+            self.assertEqual(len(ar["categories"]), 6)
+            self.assertEqual(len(ar["daily_30"]), 30)
+            bal_before = ar["balance_uah"]
+            self.assertGreaterEqual(bal_before, 15.0)
+
+            # Redeem 10 UAH for treats
+            st, rdm = call("POST", "/api/rewards/redeem", {"amount_uah": 10.0, "note": "Кава і круасан"})
+            self.assertEqual(st, 200)
+            self.assertAlmostEqual(rdm["balance_uah"], bal_before - 10.0, places=2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

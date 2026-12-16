@@ -10,7 +10,7 @@
 
 import { api } from '../api.js';
 import { sfx, speakEnglish } from '../audio.js';
-import { attachInteractiveText, closeInteractivePopover, renderInteractiveText } from '../interactive_text.js';
+import { attachInteractiveText, closeInteractivePopover, prefetchTextWords, renderInteractiveText } from '../interactive_text.js';
 import { esc } from '../utils.js';
 
 let readerKeyHandler = null;
@@ -107,6 +107,8 @@ export async function renderReaderView(container, app, params = {}) {
   let chapterIdx = 0;
   let pageIdx = 0;
   let prefs = loadPrefs();
+  let pageOpenedAt = Date.now();
+  const rewardedPages = new Set();
 
   // Gutendex search state
   let gxQuery = '';
@@ -146,7 +148,7 @@ export async function renderReaderView(container, app, params = {}) {
   }
 
   let progressTimer = null;
-  function persistBookmarkDebounced() {
+  function persistBookmarkDebounced(extra = {}) {
     if (!activeBook) return;
     clearTimeout(progressTimer);
     progressTimer = setTimeout(() => {
@@ -155,6 +157,7 @@ export async function renderReaderView(container, app, params = {}) {
         chapter_index: chapterIdx,
         page_index: pageIdx,
         scroll_pct: computeOverallPct(),
+        ...extra,
       }).catch(() => {});
     }, 350);
   }
@@ -264,6 +267,7 @@ export async function renderReaderView(container, app, params = {}) {
       category: `Книга: ${activeBook.title.slice(0, 28)}`,
       bookId: activeBook.id,
       getProgress: () => ({ chapter_index: chapterIdx, page_index: pageIdx, scroll_pct: computeOverallPct() }),
+      getKnownWords: () => knownWords,
       onWordSaved: (_w, updatedMap) => {
         if (updatedMap) {
           knownWords = updatedMap;
@@ -277,6 +281,10 @@ export async function renderReaderView(container, app, params = {}) {
         }
       },
     });
+
+    // Silently prefetch translations for all unknown words on this page -> 0 ms on click!
+    prefetchTextWords(currentParagraphs.join(' '), knownWords);
+    pageOpenedAt = Date.now();
 
     function goPrev() {
       if (pageIdx > 0) {
@@ -295,6 +303,9 @@ export async function renderReaderView(container, app, params = {}) {
     }
 
     function goNext() {
+      const prevKey = `${activeBook.id}:${chapterIdx}:${pageIdx}`;
+      const spentMs = Date.now() - pageOpenedAt;
+      const canRewardPage = spentMs >= 15000 && !rewardedPages.has(prevKey);
       if (pageIdx < pages.length - 1) {
         pageIdx += 1;
       } else if (chapterIdx < chapters.length - 1) {
@@ -304,7 +315,12 @@ export async function renderReaderView(container, app, params = {}) {
         return;
       }
       sfx.click();
-      persistBookmarkDebounced();
+      if (canRewardPage) {
+        rewardedPages.add(prevKey);
+        persistBookmarkDebounced({ page_turned: true, note: `Книга: ${activeBook.title.slice(0, 40)}` });
+      } else {
+        persistBookmarkDebounced();
+      }
       renderBookReader();
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }

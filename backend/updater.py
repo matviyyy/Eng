@@ -19,7 +19,7 @@ from backend.database import Database, utc_now_iso
 
 USER_AGENT = "LexiQuest-Updater/1.0"
 PROTECTED_DIRS = {"data", ".git", "__pycache__", ".venv", "venv"}
-UPDATABLE_ITEMS = ["backend", "frontend", "run.py", "version.json", "LexiQuest.bat", "LexiQuest.vbs", "README.md", "PUBLISH_GUIDE.md"]
+UPDATABLE_ITEMS = ["backend", "frontend", "extension", "run.py", "version.json", "LexiQuest.bat", "LexiQuest.vbs", "README.md", "PUBLISH_GUIDE.md"]
 
 
 def parse_semver(ver: str) -> tuple[int, ...]:

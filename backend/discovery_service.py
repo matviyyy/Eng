@@ -485,49 +485,25 @@ class DiscoveryService:
         low = clean.lower()
         known_map = self.db.get_known_words_map(profile_id)
         existing = known_map.get(low)
-        words_in_query = re.findall(r"[A-Za-z]+(?:['’-][A-Za-z]+)?", clean)
-        is_phrase = len(words_in_query) >= 2
+        prof = self.db.get_profile(profile_id) or {}
+        accent = prof.get("voice_accent", "en-US")
 
-        if is_phrase:
-            tr_key = f"inline_phrase_v1:{low}"
-            cached = self.db.get_cache(tr_key, max_age_days=30)
-            if isinstance(cached, dict) and cached.get("translation"):
-                payload = dict(cached)
-            else:
-                gt = _gtranslate(clean, sl="en", tl="uk", include_dict=False)
-                payload = {
-                    "text": clean,
-                    "is_phrase": True,
-                    "translation": gt.get("primary") or clean,
-                    "alt_translations": [],
-                    "phonetic": "",
-                    "audio_url": "",
-                    "part_of_speech": "phrase",
-                    "cefr": "B1",
-                    "definition_en": "",
-                }
-                if payload["translation"]:
-                    self.db.set_cache(tr_key, payload)
-        else:
-            # Fast cached dictionary lookup for single word
-            prof = self.db.get_profile(profile_id) or {}
-            accent = prof.get("voice_accent", "en-US")
-            full = self.dictionary.lookup_word_details(clean, preferred_accent=accent)
-            payload = {
-                "text": full.get("word") or clean,
-                "is_phrase": False,
-                "translation": full.get("translation") or clean,
-                "alt_translations": (full.get("alt_translations") or [])[:4],
-                "phonetic": full.get("phonetic") or "",
-                "audio_url": full.get("audio_url") or "",
-                "part_of_speech": full.get("part_of_speech") or "word",
-                "cefr": full.get("cefr") or "B1",
-                "definition_en": full.get("definition_en") or "",
-            }
-
-        payload["in_vocabulary"] = bool(existing)
-        payload["existing_word"] = existing
-        payload["context_sentence"] = (context_sentence or "").strip()
+        # Ultra-fast lookup (1-5 ms cached/prefetched, ~150-300 ms live — NEVER waits on Tatoeba!)
+        fast = self.dictionary.fast_translate(clean, preferred_accent=accent, include_dict_meta=True)
+        payload = {
+            "text": fast.get("word") or clean,
+            "is_phrase": bool(fast.get("is_phrase")),
+            "translation": fast.get("translation") or clean,
+            "alt_translations": (fast.get("alt_translations") or [])[:4],
+            "phonetic": fast.get("phonetic") or "",
+            "audio_url": fast.get("audio_url") or "",
+            "part_of_speech": fast.get("part_of_speech") or ("phrase" if fast.get("is_phrase") else "word"),
+            "cefr": fast.get("cefr") or "B1",
+            "definition_en": fast.get("definition_en") or "",
+            "in_vocabulary": bool(existing),
+            "existing_word": existing,
+            "context_sentence": (context_sentence or "").strip(),
+        }
         return payload
 
     def quick_save_from_context(
@@ -544,36 +520,57 @@ class DiscoveryService:
 
         prof = self.db.get_profile(profile_id) or {}
         accent = prof.get("voice_accent", "en-US")
-        full = self.dictionary.lookup_word_details(clean, preferred_accent=accent)
 
-        final_tr = (translation or "").strip() or full.get("translation") or clean
-        examples = list(full.get("examples") or [])
+        # Instant lookup from cache/fast_translate (NEVER stalls the Save button on Tatoeba!)
+        fast = self.dictionary.fast_translate(clean, preferred_accent=accent, include_dict_meta=False)
+        final_tr = (translation or "").strip() or fast.get("translation") or clean
+        pos = fast.get("part_of_speech") or ("phrase" if " " in clean else "word")
+        cefr = fast.get("cefr") or "B1"
 
-        # If a real context sentence from the book/fact/trivia was captured, place it as Example #1!
+        # If a real context sentence from the book/video/fact was captured, place it as Example #1!
+        initial_examples: list[dict[str, str]] = []
         ctx_clean = re.sub(r"\s+", " ", (context_sentence or "")).strip()
-        if ctx_clean and 12 <= len(ctx_clean) <= 260 and clean.lower() in ctx_clean.lower():
-            ctx_uk_list = _batch_translate_en_uk([ctx_clean])
-            ctx_uk = ctx_uk_list[0] if ctx_uk_list else ""
-            # Avoid duplicate sentence
-            examples = [e for e in examples if (e.get("en") or "").strip().lower() != ctx_clean.lower()]
-            examples.insert(0, {"en": ctx_clean, "uk": ctx_uk})
+        saved_ctx_en = ""
+        if ctx_clean and 10 <= len(ctx_clean) <= 280 and clean.lower() in ctx_clean.lower():
+            initial_examples.append({"en": ctx_clean, "uk": ""})
+            saved_ctx_en = ctx_clean
+
+        examples_3, temp_fb_en, needs_bg = self.dictionary.ensure_three_examples_instant(
+            word=fast.get("word") or clean,
+            translation=final_tr,
+            existing_examples=initial_examples,
+            pos=pos,
+            cefr=cefr,
+            preferred_accent=accent,
+        )
 
         word_payload = {
-            "word": full.get("word") or clean,
+            "word": fast.get("word") or clean,
             "translation": final_tr,
-            "alt_translations": full.get("alt_translations") or [],
-            "phonetic": full.get("phonetic") or "",
-            "audio_url": full.get("audio_url") or "",
-            "part_of_speech": full.get("part_of_speech") or ("phrase" if " " in clean else "word"),
-            "cefr": full.get("cefr") or "B1",
+            "alt_translations": fast.get("alt_translations") or [],
+            "phonetic": fast.get("phonetic") or "",
+            "audio_url": fast.get("audio_url") or "",
+            "part_of_speech": pos,
+            "cefr": cefr,
             "category": (category or "Читалка").strip(),
-            "spelling_variants": full.get("spelling_variants") or [],
-            "definition_en": full.get("definition_en") or "",
+            "spelling_variants": fast.get("spelling_variants") or [],
+            "definition_en": fast.get("definition_en") or "",
             "is_shared": True,
-            "examples": examples[:3],
+            "examples": examples_3,
         }
         word, created = self.db.add_word(profile_id, word_payload)
-        return {"word": word, "created": created}
+
+        # Silently upgrade fallback examples + translate context sentence + fill IPA/audio in background!
+        if created and (needs_bg or saved_ctx_en or not word.get("phonetic")):
+            self.dictionary.enrich_word_in_background(
+                word_id=word["id"],
+                word_text=word["word"],
+                replace_en_set=temp_fb_en,
+                context_en=saved_ctx_en,
+                preferred_accent=accent,
+            )
+
+        return {"word": word, "created": created, "enriching_in_background": bool(created and (needs_bg or saved_ctx_en))}
 
     # ------------------------------------------------------------------
     # 6. Native Video Pronunciation (YouGlish Widget + Optional VocaFlare Cached!)
