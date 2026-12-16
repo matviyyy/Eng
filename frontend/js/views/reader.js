@@ -14,12 +14,22 @@ import { attachInteractiveText, closeInteractivePopover, prefetchTextWords, rend
 import { esc } from '../utils.js';
 
 let readerKeyHandler = null;
+let readerLeaveHook = null;
 
-export function cleanupReaderListeners() {
-  closeInteractivePopover();
+function clearReaderKeyHandler() {
   if (readerKeyHandler) {
     window.removeEventListener('keydown', readerKeyHandler);
     readerKeyHandler = null;
+  }
+}
+
+export function cleanupReaderListeners() {
+  closeInteractivePopover();
+  clearReaderKeyHandler();
+  if (readerLeaveHook) {
+    const hook = readerLeaveHook;
+    readerLeaveHook = null;
+    try { hook(); } catch {}
   }
 }
 
@@ -108,6 +118,7 @@ export async function renderReaderView(container, app, params = {}) {
   let pageIdx = 0;
   let prefs = loadPrefs();
   let pageOpenedAt = Date.now();
+  let currentPageKey = null;
   const rewardedPages = new Set();
 
   // Gutendex search state
@@ -148,25 +159,50 @@ export async function renderReaderView(container, app, params = {}) {
   }
 
   let progressTimer = null;
+  function saveBookmarkNow(extra = {}) {
+    if (!activeBook) return Promise.resolve();
+    clearTimeout(progressTimer);
+    const payload = {
+      chapter_index: chapterIdx,
+      page_index: pageIdx,
+      scroll_pct: computeOverallPct(),
+      ...extra,
+    };
+    return api.saveBookProgress(activeBook.id, payload).catch(() => {});
+  }
+
   function persistBookmarkDebounced(extra = {}) {
     if (!activeBook) return;
     clearTimeout(progressTimer);
+    const bookId = activeBook.id;
+    const payload = {
+      chapter_index: chapterIdx,
+      page_index: pageIdx,
+      scroll_pct: computeOverallPct(),
+      ...extra,
+    };
     progressTimer = setTimeout(() => {
-      if (!activeBook) return;
-      api.saveBookProgress(activeBook.id, {
-        chapter_index: chapterIdx,
-        page_index: pageIdx,
-        scroll_pct: computeOverallPct(),
-        ...extra,
-      }).catch(() => {});
+      api.saveBookProgress(bookId, payload).catch(() => {});
     }, 350);
+  }
+
+  function creditCurrentPageIfEligible() {
+    if (!activeBook) return Promise.resolve(null);
+    const curKey = `${activeBook.id}:${chapterIdx}:${pageIdx}`;
+    const spentMs = Date.now() - pageOpenedAt;
+    if (spentMs < 15000 || rewardedPages.has(curKey)) return Promise.resolve(null);
+    rewardedPages.add(curKey);
+    const note = `Книга: ${(activeBook.title || '').slice(0, 40)}`;
+    return api.trackActivity('reading', 1.0, note).catch(() => null);
   }
 
   // ---------------- Interactive Book Reading View ----------------
 
   function renderBookReader() {
-    cleanupReaderListeners();
+    closeInteractivePopover();
+    clearReaderKeyHandler();
     if (!activeBook) {
+      readerLeaveHook = null;
       renderShell();
       return;
     }
@@ -178,6 +214,15 @@ export async function renderReaderView(container, app, params = {}) {
     pageIdx = Math.max(0, Math.min(pageIdx, pages.length - 1));
     const currentParagraphs = pages[pageIdx] || [];
     const overallPct = computeOverallPct();
+    const pageKey = `${activeBook.id}:${chapterIdx}:${pageIdx}`;
+    if (pageKey !== currentPageKey) {
+      currentPageKey = pageKey;
+      pageOpenedAt = Date.now();
+    }
+    readerLeaveHook = () => {
+      creditCurrentPageIfEligible();
+      saveBookmarkNow();
+    };
 
     const paperClass = prefs.paper === 'sepia' ? 'paper-sepia' : prefs.paper === 'night' ? 'paper-night' : '';
     const fontClass = prefs.fontFamily === 'serif' ? 'reader-serif' : 'reader-sans';
@@ -284,7 +329,6 @@ export async function renderReaderView(container, app, params = {}) {
 
     // Silently prefetch translations for all unknown words on this page -> 0 ms on click!
     prefetchTextWords(currentParagraphs.join(' '), knownWords);
-    pageOpenedAt = Date.now();
 
     function goPrev() {
       if (pageIdx > 0) {
@@ -297,15 +341,12 @@ export async function renderReaderView(container, app, params = {}) {
         return;
       }
       sfx.click();
-      persistBookmarkDebounced();
       renderBookReader();
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
 
     function goNext() {
-      const prevKey = `${activeBook.id}:${chapterIdx}:${pageIdx}`;
-      const spentMs = Date.now() - pageOpenedAt;
-      const canRewardPage = spentMs >= 15000 && !rewardedPages.has(prevKey);
+      creditCurrentPageIfEligible();
       if (pageIdx < pages.length - 1) {
         pageIdx += 1;
       } else if (chapterIdx < chapters.length - 1) {
@@ -315,29 +356,25 @@ export async function renderReaderView(container, app, params = {}) {
         return;
       }
       sfx.click();
-      if (canRewardPage) {
-        rewardedPages.add(prevKey);
-        persistBookmarkDebounced({ page_turned: true, note: `Книга: ${activeBook.title.slice(0, 40)}` });
-      } else {
-        persistBookmarkDebounced();
-      }
       renderBookReader();
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
 
     container.querySelector('#rd-back')?.addEventListener('click', async () => {
       sfx.click();
-      persistBookmarkDebounced();
+      readerLeaveHook = null;
+      await Promise.all([creditCurrentPageIfEligible(), saveBookmarkNow()]);
       activeBook = null;
+      currentPageKey = null;
       cleanupReaderListeners();
       await refreshLibrary();
       renderShell();
     });
 
     container.querySelector('#rd-chapter-sel')?.addEventListener('change', (e) => {
+      creditCurrentPageIfEligible();
       chapterIdx = Number(e.target.value);
       pageIdx = 0;
-      persistBookmarkDebounced();
       renderBookReader();
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
