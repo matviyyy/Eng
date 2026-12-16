@@ -203,6 +203,7 @@ def make_handler(ctx: AppContext):
                     "categories": ctx.db.get_categories(pid),
                     "update_config": ctx.updater.get_config(),
                     "active_game": ctx.db.get_active_game(pid),
+                    "active_grammar": ctx.db.get_active_grammar(pid),
                     "video_config": {
                         "vocaflare_configured": bool((app_cfg.get("vocaflare_api_key") or "").strip()),
                     },
@@ -389,6 +390,10 @@ def make_handler(ctx: AppContext):
 
             # ---- Grammar Academy GET ----
 
+            if path == "/api/grammar/active":
+                self._send_json({"active_grammar": ctx.db.get_active_grammar(pid)})
+                return
+
             if path == "/api/grammar/topics":
                 pmap = ctx.db.get_grammar_progress_map(pid)
                 enriched = []
@@ -432,6 +437,7 @@ def make_handler(ctx: AppContext):
                     },
                     "ai_config": ctx.grammar.get_ai_config(),
                     "known_words": ctx.db.get_known_words_map(pid),
+                    "active_grammar": ctx.db.get_active_grammar(pid),
                 })
                 return
 
@@ -446,6 +452,7 @@ def make_handler(ctx: AppContext):
                     "topic": {**topic, "progress": pr},
                     "ai_config": ctx.grammar.get_ai_config(),
                     "known_words": ctx.db.get_known_words_map(pid),
+                    "active_grammar": ctx.db.get_active_grammar(pid),
                 })
                 return
 
@@ -978,6 +985,7 @@ def make_handler(ctx: AppContext):
             if path == "/api/grammar/complete":
                 results = body.get("results") or []
                 res = ctx.db.record_grammar_session(pid, results)
+                ctx.db.clear_active_grammar(pid)
                 self._send_json(res)
                 return
 
@@ -1040,6 +1048,11 @@ def make_handler(ctx: AppContext):
                 self._send_json({"ok": True})
                 return
 
+            if path == "/api/grammar/active":
+                ctx.db.save_active_grammar(pid, body)
+                self._send_json({"ok": True})
+                return
+
             if path == "/api/updates/config":
                 cfg = ctx.updater.save_config(body)
                 self._send_json(cfg)
@@ -1073,6 +1086,11 @@ def make_handler(ctx: AppContext):
             pid = self._profile_id(query)
             if path == "/api/game/active":
                 ctx.db.clear_active_game(pid)
+                self._send_json({"ok": True})
+                return
+
+            if path == "/api/grammar/active":
+                ctx.db.clear_active_grammar(pid)
                 self._send_json({"ok": True})
                 return
 

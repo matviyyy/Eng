@@ -384,8 +384,11 @@ export async function renderReaderView(container, app, params = {}) {
     container.querySelector('#rd-next')?.addEventListener('click', goNext);
 
     readerKeyHandler = (ev) => {
-      const tag = document.activeElement?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const el = document.activeElement;
+      const tag = el?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
+      const modalRoot = document.querySelector('#modal-root');
+      if (modalRoot && !modalRoot.hidden) return;
       if (ev.key === 'ArrowLeft') goPrev();
       if (ev.key === 'ArrowRight') goNext();
     };

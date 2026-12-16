@@ -56,6 +56,10 @@ export async function renderDashboardView(container, app) {
   const achievements = stats.achievements || [];
   const unlockedAch = achievements.filter((a) => a.unlocked);
   const hasPausedGame = Boolean(app.state.activeGame?.rounds?.length && app.state.activeGame.index < app.state.activeGame.rounds.length);
+  const hasPausedGrammar = Boolean(
+    app.state.activeGrammar?.drillItems?.length
+    && Number(app.state.activeGrammar.drillIdx || 0) < app.state.activeGrammar.drillItems.length
+  );
 
   // Today's plan progress calculations
   const reviewTotalToday = doneToday + dueCount;
@@ -103,6 +107,11 @@ export async function renderDashboardView(container, app) {
         ${hasPausedGame ? `
           <button class="btn btn-primary" id="dash-resume-game">
             ▶ Продовжити гру (${app.state.activeGame.index + 1}/${app.state.activeGame.rounds.length})
+          </button>
+        ` : ''}
+        ${hasPausedGrammar ? `
+          <button class="btn btn-emerald" id="dash-resume-grammar">
+            ▶ Продовжити граматику (${Number(app.state.activeGrammar.drillIdx || 0) + 1}/${app.state.activeGrammar.drillItems.length})
           </button>
         ` : ''}
       </div>
@@ -380,6 +389,11 @@ export async function renderDashboardView(container, app) {
   container.querySelector('#dash-resume-game')?.addEventListener('click', () => {
     sfx.click();
     app.navigate('game');
+  });
+
+  container.querySelector('#dash-resume-grammar')?.addEventListener('click', () => {
+    sfx.click();
+    app.navigate('grammar');
   });
 
   container.querySelector('#dash-kpi-review')?.addEventListener('click', () => {

@@ -27,12 +27,37 @@ const SESSION_TITLES = {
 };
 
 let activeKeyHandler = null;
+let gameListenerVersion = 0;
+
+function isTypingTarget(el) {
+  if (!el || el.nodeType !== 1 || el.disabled) return false;
+  const tag = el.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+}
+
+function isModalOpen() {
+  const modalRoot = document.querySelector('#modal-root');
+  return Boolean(modalRoot && !modalRoot.hidden);
+}
 
 export function cleanupGameListeners() {
+  gameListenerVersion += 1;
   if (activeKeyHandler) {
     window.removeEventListener('keydown', activeKeyHandler);
     activeKeyHandler = null;
   }
+}
+
+function setGameKeyHandler(handler) {
+  cleanupGameListeners();
+  const wrapped = (e) => {
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    if (isModalOpen()) return;
+    if (isTypingTarget(document.activeElement) || isTypingTarget(e.target)) return;
+    handler(e);
+  };
+  activeKeyHandler = wrapped;
+  window.addEventListener('keydown', wrapped);
 }
 
 export async function renderGameView(container, app, launchParams = {}) {
@@ -559,6 +584,8 @@ function runQuestLoop(container, app, run) {
   async function gradeRound(r, isCorrect, extraMsg = '') {
     if (answered) return;
     answered = true;
+    cleanupGameListeners();
+    const roundGen = gameListenerVersion;
     const elapsed = Date.now() - roundStartedAt;
     run.gradedRounds += 1;
 
@@ -620,6 +647,8 @@ function runQuestLoop(container, app, run) {
       }
     }
 
+    if (gameListenerVersion !== roundGen || !container.isConnected) return;
+
     run.totalXp += xpEarned;
     if (isCorrect && xpEarned > 0) floatXp(`+${xpEarned} XP`, window.innerWidth / 2, 130);
 
@@ -675,13 +704,12 @@ function runQuestLoop(container, app, run) {
       openVideoPronunciationModal(r.word, app);
     });
 
-    activeKeyHandler = (e) => {
-      if (e.key === 'Enter') {
+    setGameKeyHandler((e) => {
+      if (e.key === 'Enter' && !e.repeat) {
         e.preventDefault();
         advance();
       }
-    };
-    window.addEventListener('keydown', activeKeyHandler);
+    });
   }
 
   function advance() {
@@ -770,13 +798,12 @@ function runQuestLoop(container, app, run) {
       advance();
     };
     el.querySelector('#btn-disc-go')?.addEventListener('click', goNext);
-    activeKeyHandler = (e) => {
-      if (e.key === 'Enter') {
+    setGameKeyHandler((e) => {
+      if (e.key === 'Enter' && !e.repeat) {
         e.preventDefault();
         goNext();
       }
-    };
-    window.addEventListener('keydown', activeKeyHandler);
+    });
   }
 
   // ================= 2. BLITZ CHOICE =================
@@ -843,10 +870,9 @@ function runQuestLoop(container, app, run) {
       });
     });
 
-    activeKeyHandler = (e) => {
+    setGameKeyHandler((e) => {
       if (!answered && ['1', '2', '3', '4'].includes(e.key)) pick(Number(e.key) - 1);
-    };
-    window.addEventListener('keydown', activeKeyHandler);
+    });
   }
 
   // ================= 3. CONTEXT CLOZE =================
@@ -898,6 +924,7 @@ function runQuestLoop(container, app, run) {
         const slot = el.querySelector('#cloze-blank-slot');
         if (slot) slot.textContent = r.expected_form || r.word;
         inp.disabled = true;
+        inp.blur();
         gradeRound(r, ok, ok ? '' : `Твоя відповідь: «${esc(inp.value)}», очікувалось: <strong>${esc(r.expected_form || r.word)}</strong>`);
       });
 
@@ -942,10 +969,9 @@ function runQuestLoop(container, app, run) {
       el.querySelector('#pw-cloze-say')?.addEventListener('click', () => {
         usePowerup(10, () => speakEnglish(r.word, { audioUrl: r.audio_url }));
       });
-      activeKeyHandler = (e) => {
+      setGameKeyHandler((e) => {
         if (!answered && ['1', '2', '3', '4'].includes(e.key)) pick(Number(e.key) - 1);
-      };
-      window.addEventListener('keydown', activeKeyHandler);
+      });
     }
   }
 
@@ -1050,7 +1076,7 @@ function runQuestLoop(container, app, run) {
       gradeRound(r, ok, ok ? '' : `Зібрано: «${esc(built)}», правильно: <strong>${esc(r.word)}</strong>`);
     }
 
-    activeKeyHandler = (e) => {
+    setGameKeyHandler((e) => {
       if (answered) return;
       if (e.key === 'Backspace') {
         e.preventDefault();
@@ -1071,8 +1097,7 @@ function runQuestLoop(container, app, run) {
         const tile = r.tiles.find((t) => !used.has(t.idx) && t.char.toLowerCase() === ch);
         if (tile) placeTile(tile.idx);
       }
-    };
-    window.addEventListener('keydown', activeKeyHandler);
+    });
     renderForge();
   }
 
@@ -1166,7 +1191,7 @@ function runQuestLoop(container, app, run) {
       gradeRound(r, ok, ok ? '' : `Правильне речення: <strong>${esc(r.full_sentence)}</strong>`);
     }
 
-    activeKeyHandler = (e) => {
+    setGameKeyHandler((e) => {
       if (answered) return;
       if (e.key === 'Backspace' && selected.length > 0) {
         e.preventDefault();
@@ -1176,8 +1201,7 @@ function runQuestLoop(container, app, run) {
         e.preventDefault();
         checkSentence();
       }
-    };
-    window.addEventListener('keydown', activeKeyHandler);
+    });
     renderBuilder();
   }
 
@@ -1231,15 +1255,14 @@ function runQuestLoop(container, app, run) {
     }
 
     el.querySelectorAll('.option-btn').forEach((b) => b.addEventListener('click', () => pick(Number(b.dataset.idx))));
-    activeKeyHandler = (e) => {
+    setGameKeyHandler((e) => {
       if (answered) return;
       if (['1', '2', '3', '4'].includes(e.key)) pick(Number(e.key) - 1);
       else if (e.code === 'Space') {
         e.preventDefault();
         playAudio(false);
       }
-    };
-    window.addEventListener('keydown', activeKeyHandler);
+    });
   }
 
   // ================= 7. SPELL RECALL =================
@@ -1278,6 +1301,7 @@ function runQuestLoop(container, app, run) {
       const accepted = r.accepted_answers || [r.expected.toLowerCase()];
       if (accepted.includes(val)) {
         inp.disabled = true;
+        inp.blur();
         gradeRound(r, true);
         return;
       }
@@ -1290,6 +1314,7 @@ function runQuestLoop(container, app, run) {
         return;
       }
       inp.disabled = true;
+      inp.blur();
       gradeRound(r, false, `Ти написав «${esc(inp.value)}», правильне написання: <strong>${esc(r.expected)}</strong>`);
     });
 

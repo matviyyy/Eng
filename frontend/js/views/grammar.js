@@ -41,6 +41,15 @@ function cefrChipClass(cefr) {
   return 'chip-amber';
 }
 
+function isSavedGrammarValid(sg) {
+  return Boolean(
+    sg
+    && Array.isArray(sg.drillItems)
+    && sg.drillItems.length > 0
+    && Number(sg.drillIdx || 0) < sg.drillItems.length
+  );
+}
+
 export async function renderGrammarView(container, app, params = {}) {
   closeInteractivePopover();
 
@@ -79,6 +88,9 @@ export async function renderGrammarView(container, app, params = {}) {
     summary = res.summary || {};
     aiConfig = res.ai_config || { provider: 'gemini', configured: false };
     knownWords = res.known_words || {};
+    if (res.active_grammar !== undefined) {
+      app.setActiveGrammarState(res.active_grammar || null);
+    }
     if (activeTopic) {
       activeTopic = topics.find((t) => t.id === activeTopic.id) || activeTopic;
     }
@@ -93,6 +105,73 @@ export async function renderGrammarView(container, app, params = {}) {
     drillResults = [];
     drillFinished = false;
     drillSummary = null;
+  }
+
+  function buildDrillSnapshot(overrides = {}) {
+    if (!drillItems || !drillItems.length || drillFinished) return null;
+    const isMixed = screen === 'mixed_drill' || !activeTopic;
+    const advanceOnSave = drillAnswered && drillIdx < drillItems.length - 1;
+    return {
+      screen: isMixed ? 'mixed_drill' : 'topic',
+      topicId: isMixed ? 'mixed' : activeTopic.id,
+      topicTitle: isMixed
+        ? `Мікс-тренажер (${cefrFilter === 'ALL' ? 'A1–C1' : cefrFilter})`
+        : activeTopic.title,
+      topicIcon: isMixed ? '⚡' : (activeTopic.icon || '📖'),
+      cefrFilter,
+      drillSource,
+      drillMode,
+      drillCount,
+      drillItems,
+      drillIdx: advanceOnSave ? drillIdx + 1 : drillIdx,
+      drillAnswered: advanceOnSave ? false : drillAnswered,
+      drillIsCorrect: advanceOnSave ? false : drillIsCorrect,
+      drillUserAns: advanceOnSave ? '' : drillUserAns,
+      drillResults,
+      ...overrides,
+    };
+  }
+
+  function persistDrillProgress(overrides = {}) {
+    const snap = buildDrillSnapshot(overrides);
+    if (!snap) return Promise.resolve();
+    app.setActiveGrammarState(snap);
+    return api.saveActiveGrammar(snap).catch(() => {});
+  }
+
+  async function clearSavedDrill() {
+    app.setActiveGrammarState(null);
+    await api.clearActiveGrammar().catch(() => {});
+  }
+
+  function restoreSavedDrill(saved) {
+    if (!isSavedGrammarValid(saved)) return false;
+    cefrFilter = saved.cefrFilter || 'ALL';
+    drillSource = saved.drillSource || 'procedural';
+    drillMode = saved.drillMode || 'mixed';
+    drillCount = Number(saved.drillCount || saved.drillItems.length || 8);
+    drillItems = [...saved.drillItems];
+    drillIdx = Math.max(0, Math.min(Number(saved.drillIdx || 0), drillItems.length - 1));
+    drillAnswered = Boolean(saved.drillAnswered);
+    drillIsCorrect = Boolean(saved.drillIsCorrect);
+    drillUserAns = String(saved.drillUserAns || '');
+    drillResults = Array.isArray(saved.drillResults) ? [...saved.drillResults] : [];
+    drillFinished = false;
+    drillSummary = null;
+
+    if (saved.screen === 'mixed_drill' || saved.topicId === 'mixed') {
+      activeTopic = null;
+      screen = 'mixed_drill';
+    } else {
+      activeTopic = topics.find((t) => t.id === saved.topicId) || null;
+      if (activeTopic) {
+        screen = 'topic';
+        topicTab = 'drill';
+      } else {
+        screen = 'mixed_drill';
+      }
+    }
+    return true;
   }
 
   async function startDrill({ topicId, cefr = '', useAi = false }) {
@@ -115,6 +194,7 @@ export async function renderGrammarView(container, app, params = {}) {
         render();
         return;
       }
+      persistDrillProgress();
       render();
     } catch (err) {
       app.toast(err.message || 'Помилка генерації вправ', 'err');
@@ -138,18 +218,41 @@ export async function renderGrammarView(container, app, params = {}) {
     const filtered = cefrFilter === 'ALL'
       ? topics
       : topics.filter((t) => t.cefr === cefrFilter);
+    const savedGr = app.state.activeGrammar;
+    const hasSaved = isSavedGrammarValid(savedGr);
+    const savedCorrect = hasSaved ? (savedGr.drillResults || []).filter((r) => r.is_correct).length : 0;
 
     container.innerHTML = `
       <div class="page-header">
         <div>
           <h1 class="page-title">Академія Граматики (A1–C1)</h1>
-          <p class="page-subtitle">24 ключові правила англійської українською, процедурний генератор завдань та жива перевірка власних речень</p>
+          <p class="page-subtitle">24 ключові правила англійської українською, процедурний генератор завдань та жива перевірка власних речень · прогрес тренування автоматично зберігається</p>
         </div>
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
           <button class="btn btn-secondary" id="gr-open-sandbox">✍️ Перевірити своє речення</button>
           <button class="btn btn-primary" id="gr-start-mixed">⚡ Мікс-тренажер (${cefrFilter === 'ALL' ? 'A1–C1' : cefrFilter})</button>
         </div>
       </div>
+
+      ${hasSaved ? `
+        <div class="card" style="margin-bottom:20px; border-color:var(--emerald); background:linear-gradient(135deg, rgba(16,185,129,0.14), var(--bg-card));">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap;">
+            <div>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+                <span class="chip chip-emerald">⏸ Збережене тренування</span>
+                <strong>${esc(savedGr.topicIcon || '📖')} ${esc(savedGr.topicTitle || 'Тренування граматики')}</strong>
+              </div>
+              <div style="font-size:13.5px; color:var(--text-secondary);">
+                Завдання <strong>${Number(savedGr.drillIdx || 0) + 1} з ${savedGr.drillItems.length}</strong> · Правильних: <strong>${savedCorrect}</strong>
+              </div>
+            </div>
+            <div style="display:flex; gap:8px;">
+              <button class="btn btn-emerald" id="gr-resume-saved">▶ Продовжити</button>
+              <button class="btn btn-ghost btn-sm" id="gr-discard-saved">✕ Скинути</button>
+            </div>
+          </div>
+        </div>
+      ` : ''}
 
       <!-- Summary KPI Strip -->
       <div class="grid-4" style="margin-bottom:20px;">
@@ -220,13 +323,27 @@ export async function renderGrammarView(container, app, params = {}) {
 
               <div style="display:flex; gap:8px;">
                 <button class="btn btn-secondary btn-sm" style="flex:1;" data-open-rule="${esc(t.id)}">📖 Правило</button>
-                <button class="btn btn-primary btn-sm" style="flex:1;" data-open-drill="${esc(t.id)}">🎮 Тренувати</button>
+                <button class="btn ${hasSaved && savedGr.topicId === t.id ? 'btn-emerald' : 'btn-primary'} btn-sm" style="flex:1;" data-open-drill="${esc(t.id)}">
+                  ${hasSaved && savedGr.topicId === t.id ? `▶ Продовжити (${Number(savedGr.drillIdx || 0) + 1}/${savedGr.drillItems.length})` : '🎮 Тренувати'}
+                </button>
               </div>
             </div>
           `;
         }).join('')}
       </div>
     `;
+
+    container.querySelector('#gr-resume-saved')?.addEventListener('click', () => {
+      sfx.click();
+      if (restoreSavedDrill(app.state.activeGrammar)) render();
+    });
+
+    container.querySelector('#gr-discard-saved')?.addEventListener('click', async () => {
+      sfx.click();
+      await clearSavedDrill();
+      resetDrill();
+      renderMap();
+    });
 
     container.querySelectorAll('[data-gcefr]').forEach((b) => {
       b.addEventListener('click', () => {
@@ -264,7 +381,15 @@ export async function renderGrammarView(container, app, params = {}) {
 
     container.querySelectorAll('[data-open-drill]').forEach((b) => {
       b.addEventListener('click', () => {
-        activeTopic = topics.find((x) => x.id === b.dataset.openDrill);
+        const targetId = b.dataset.openDrill;
+        const sg = app.state.activeGrammar;
+        if (isSavedGrammarValid(sg) && sg.topicId === targetId) {
+          sfx.click();
+          restoreSavedDrill(sg);
+          render();
+          return;
+        }
+        activeTopic = topics.find((x) => x.id === targetId);
         topicTab = 'drill';
         screen = 'topic';
         startDrill({ topicId: activeTopic.id, useAi: false });
@@ -302,6 +427,9 @@ export async function renderGrammarView(container, app, params = {}) {
 
     container.querySelector('#gr-back-map')?.addEventListener('click', async () => {
       sfx.click();
+      if (drillItems && !drillFinished) {
+        await persistDrillProgress();
+      }
       screen = 'map';
       resetDrill();
       await loadTopics();
@@ -313,6 +441,12 @@ export async function renderGrammarView(container, app, params = {}) {
         sfx.click();
         topicTab = b.dataset.ttab;
         if (topicTab === 'drill' && !drillItems) {
+          const sg = app.state.activeGrammar;
+          if (isSavedGrammarValid(sg) && sg.topicId === t.id) {
+            restoreSavedDrill(sg);
+            render();
+            return;
+          }
           startDrill({ topicId: t.id, useAi: false });
           return;
         }
@@ -432,6 +566,13 @@ export async function renderGrammarView(container, app, params = {}) {
       b.addEventListener('click', () => speakEnglish(t.examples[Number(b.dataset.gexSay)]?.en || ''));
     });
     slot.querySelector('#gr-rule-go-drill')?.addEventListener('click', () => {
+      const sg = app.state.activeGrammar;
+      if (isSavedGrammarValid(sg) && sg.topicId === t.id) {
+        sfx.click();
+        restoreSavedDrill(sg);
+        render();
+        return;
+      }
       topicTab = 'drill';
       startDrill({ topicId: t.id, useAi: false });
     });
@@ -457,6 +598,9 @@ export async function renderGrammarView(container, app, params = {}) {
     `;
     container.querySelector('#gr-mix-back')?.addEventListener('click', async () => {
       sfx.click();
+      if (drillItems && !drillFinished) {
+        await persistDrillProgress();
+      }
       screen = 'map';
       resetDrill();
       await loadTopics();
@@ -567,12 +711,14 @@ export async function renderGrammarView(container, app, params = {}) {
             <span class="chip ${cefrChipClass(item.cefr)}">${esc(item.cefr)} · ${esc(item.topic_title)}</span>
             ${item.ai_generated ? `<span class="chip chip-sky">🤖 AI</span>` : ''}
           </div>
-          <div style="display:flex; align-items:center; gap:8px;">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
             <span style="font-size:13px; font-weight:700; color:var(--emerald-text);">✓ ${correctSoFar}</span>
             ${aiConfig.configured && topicId !== 'mixed' && drillSource === 'procedural'
               ? `<button class="btn btn-ghost btn-sm" id="gd-switch-ai" title="Згенерувати нові вправи через AI на базі твоїх слів">🤖 AI</button>`
               : ''}
             <button class="btn btn-ghost btn-sm" id="gd-reconfig">⚙️ Формат</button>
+            <button class="btn btn-secondary btn-sm" id="gd-pause" title="Зберегти тренування і вийти (можна повернутися пізніше!)">⏸ Пауза</button>
+            <button class="btn btn-ghost btn-sm" id="gd-cancel" title="Завершити і скинути поточне тренування">✕</button>
           </div>
         </div>
 
@@ -630,8 +776,27 @@ export async function renderGrammarView(container, app, params = {}) {
       </div>
     `;
 
-    slot.querySelector('#gd-reconfig')?.addEventListener('click', () => {
+    slot.querySelector('#gd-reconfig')?.addEventListener('click', async () => {
+      await clearSavedDrill();
       resetDrill();
+      render();
+    });
+    slot.querySelector('#gd-pause')?.addEventListener('click', async () => {
+      sfx.click();
+      await persistDrillProgress();
+      app.toast('⏸ Тренування граматики збережено! Можеш перейти в будь-яке меню і повернутися пізніше.', 'info');
+      screen = 'map';
+      resetDrill();
+      await loadTopics();
+      render();
+    });
+    slot.querySelector('#gd-cancel')?.addEventListener('click', async () => {
+      if (!confirm('Скинути поточне незавершене тренування граматики?')) return;
+      sfx.click();
+      await clearSavedDrill();
+      resetDrill();
+      screen = 'map';
+      await loadTopics();
       render();
     });
     slot.querySelector('#gd-switch-ai')?.addEventListener('click', () => {
@@ -645,6 +810,7 @@ export async function renderGrammarView(container, app, params = {}) {
       drillResults.push({ topic_id: item.topic_id, is_correct: ok });
       if (ok) sfx.correct(2);
       else sfx.wrong();
+      persistDrillProgress();
       render();
     }
 
@@ -679,14 +845,17 @@ export async function renderGrammarView(container, app, params = {}) {
         drillAnswered = false;
         drillIsCorrect = false;
         drillUserAns = '';
+        persistDrillProgress();
         render();
       } else {
         try {
           const fin = await api.completeGrammarSession(drillResults);
           drillSummary = fin;
+          app.setActiveGrammarState(null);
           if (fin.profile) app.updateProfileState(fin.profile);
           await loadTopics();
         } catch {
+          await clearSavedDrill();
           const corr = drillResults.filter((x) => x.is_correct).length;
           drillSummary = { total_correct: corr, total_items: drillResults.length, accuracy_pct: Math.round((corr / Math.max(1, drillResults.length)) * 100), xp_earned: corr * 6 };
         }
@@ -854,5 +1023,8 @@ export async function renderGrammarView(container, app, params = {}) {
   }
 
   await loadTopics();
+  if (!params.sandbox && !params.showMap && isSavedGrammarValid(app.state.activeGrammar)) {
+    restoreSavedDrill(app.state.activeGrammar);
+  }
   render();
 }

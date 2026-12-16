@@ -647,6 +647,96 @@ class LexiQuestTestSuite(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_10_active_grammar_session_persistence(self):
+        profiles = self.db.list_profiles()
+        p1, p2 = profiles[0]["id"], profiles[1]["id"]
+
+        # DB isolation per profile
+        self.assertIsNone(self.db.get_active_grammar(p1))
+        sample_state = {
+            "screen": "topic",
+            "topicId": "present_simple",
+            "topicTitle": "Present Simple",
+            "topicIcon": "⏰",
+            "drillIdx": 3,
+            "drillItems": [{"topic_id": "present_simple", "prompt": "She ___ daily.", "answer": "works"}] * 8,
+            "drillResults": [{"topic_id": "present_simple", "is_correct": True}] * 3,
+        }
+        self.db.save_active_grammar(p1, sample_state)
+        got_p1 = self.db.get_active_grammar(p1)
+        self.assertIsNotNone(got_p1)
+        self.assertEqual(got_p1["drillIdx"], 3)
+        self.assertEqual(got_p1["topicId"], "present_simple")
+        self.assertIn("saved_at", got_p1)
+        self.assertIsNone(self.db.get_active_grammar(p2))
+
+        self.db.clear_active_grammar(p1)
+        self.assertIsNone(self.db.get_active_grammar(p1))
+
+        # HTTP API round-trip: PUT / GET / bootstrap / topics / complete / DELETE
+        sandbox_root = self.tmp_path / "app_grammar_active"
+        (sandbox_root / "data").mkdir(parents=True, exist_ok=True)
+        shutil.copytree(APP_ROOT / "frontend", sandbox_root / "frontend")
+        shutil.copy2(APP_ROOT / "version.json", sandbox_root / "version.json")
+
+        server, ctx = create_server(sandbox_root, port=0)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{ctx.port}"
+
+        def call(method: str, path: str, body: dict | None = None, pid: int = 1):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"X-Profile-Id": str(pid)}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        try:
+            st, empty_res = call("GET", "/api/grammar/active")
+            self.assertEqual(st, 200)
+            self.assertIsNone(empty_res["active_grammar"])
+
+            st, put_res = call("PUT", "/api/grammar/active", sample_state)
+            self.assertEqual(st, 200)
+            self.assertTrue(put_res["ok"])
+
+            st, got_res = call("GET", "/api/grammar/active")
+            self.assertEqual(st, 200)
+            self.assertEqual(got_res["active_grammar"]["drillIdx"], 3)
+
+            st, boot = call("GET", "/api/bootstrap")
+            self.assertEqual(st, 200)
+            self.assertEqual(boot["active_grammar"]["topicId"], "present_simple")
+
+            st, topics_res = call("GET", "/api/grammar/topics")
+            self.assertEqual(st, 200)
+            self.assertEqual(topics_res["active_grammar"]["drillIdx"], 3)
+
+            # Completing a grammar session clears saved active grammar
+            st, comp = call("POST", "/api/grammar/complete", {
+                "results": [{"topic_id": "present_simple", "is_correct": True}] * 4,
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(comp["total_correct"], 4)
+
+            st, after_comp = call("GET", "/api/grammar/active")
+            self.assertEqual(st, 200)
+            self.assertIsNone(after_comp["active_grammar"])
+
+            # Save again and explicitly DELETE
+            call("PUT", "/api/grammar/active", sample_state)
+            st, del_res = call("DELETE", "/api/grammar/active")
+            self.assertEqual(st, 200)
+            self.assertTrue(del_res["ok"])
+            st, after_del = call("GET", "/api/grammar/active")
+            self.assertEqual(st, 200)
+            self.assertIsNone(after_del["active_grammar"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

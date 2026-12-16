@@ -656,8 +656,11 @@ export async function renderCinemaView(container, app, params = {}) {
 
     // Global Cinema Hotkeys!
     cinemaKeyHandler = (ev) => {
-      const tag = document.activeElement?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const el = document.activeElement;
+      const tag = el?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
+      const modalRoot = document.querySelector('#modal-root');
+      if (modalRoot && !modalRoot.hidden) return;
       if (ev.ctrlKey || ev.altKey || ev.metaKey) return;
 
       const k = ev.key.toLowerCase();

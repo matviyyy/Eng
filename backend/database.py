@@ -328,6 +328,12 @@ class Database:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS active_grammar_sessions (
+                    profile_id INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+                    state_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS books (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     title TEXT NOT NULL,
@@ -1695,6 +1701,43 @@ class Database:
     def clear_active_game(self, profile_id: int) -> None:
         with self.connect() as conn:
             conn.execute("DELETE FROM active_game_sessions WHERE profile_id = ?", (profile_id,))
+
+    # ---------------- Active (Paused / Resumable) Grammar Sessions ----------------
+
+    def get_active_grammar(self, profile_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT state_json, updated_at FROM active_grammar_sessions WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchone()
+            if not row:
+                return None
+            try:
+                state = json.loads(row["state_json"])
+                if isinstance(state, dict):
+                    state["saved_at"] = row["updated_at"]
+                    return state
+            except Exception:
+                return None
+        return None
+
+    def save_active_grammar(self, profile_id: int, state: dict[str, Any]) -> None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO active_grammar_sessions (profile_id, state_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(profile_id) DO UPDATE SET
+                    state_json = excluded.state_json,
+                    updated_at = excluded.updated_at
+                """,
+                (profile_id, json.dumps(state, ensure_ascii=False), now),
+            )
+
+    def clear_active_grammar(self, profile_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM active_grammar_sessions WHERE profile_id = ?", (profile_id,))
 
     # ---------------- Lookup Cache ----------------
 

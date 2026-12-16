@@ -28,6 +28,7 @@ class LexiQuestApp {
       network: null,
       lastUpdateCheck: null,
       activeGame: null,
+      activeGrammar: null,
     };
   }
 
@@ -35,11 +36,15 @@ class LexiQuestApp {
     this.bindShellEvents();
     const ok = await this.refreshBootstrap();
     if (!ok) return;
-    // Auto-resume an unfinished game if the app was closed mid-session!
+    // Auto-resume an unfinished game or grammar drill if the app was closed mid-session!
     const saved = this.state.activeGame;
+    const savedGr = this.state.activeGrammar;
     if (saved && saved.rounds?.length && saved.index < saved.rounds.length) {
       this.toast(`▶ Продовжено збережену гру (Раунд ${saved.index + 1} / ${saved.rounds.length})`, 'info');
       await this.navigate('game');
+    } else if (savedGr && savedGr.drillItems?.length && Number(savedGr.drillIdx || 0) < savedGr.drillItems.length) {
+      this.toast(`▶ Продовжено збережену граматику (Завдання ${Number(savedGr.drillIdx || 0) + 1} / ${savedGr.drillItems.length})`, 'info');
+      await this.navigate('grammar');
     } else {
       await this.navigate('dashboard');
     }
@@ -48,6 +53,11 @@ class LexiQuestApp {
 
   setActiveGameState(gameState) {
     this.state.activeGame = gameState || null;
+    this.renderSidebarHud();
+  }
+
+  setActiveGrammarState(grammarState) {
+    this.state.activeGrammar = grammarState || null;
     this.renderSidebarHud();
   }
 
@@ -103,10 +113,11 @@ class LexiQuestApp {
       if (e.target === modalRoot) this.closeModal();
     });
 
-    // Global shortcut: 'n' outside inputs opens Add Word!
+    // Global shortcut: Escape closes open modal
     window.addEventListener('keydown', (e) => {
-      const tag = document.activeElement?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const el = document.activeElement;
+      const tag = el?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
       if (e.key === 'Escape' && !modalRoot.hidden) this.closeModal();
     });
   }
@@ -120,6 +131,7 @@ class LexiQuestApp {
       this.state.updateConfig = data.update_config || null;
       this.state.network = data.network || null;
       this.state.activeGame = data.active_game || null;
+      this.state.activeGrammar = data.active_grammar || null;
       this.state.videoConfig = data.video_config || { vocaflare_configured: false };
       this.state.aiConfig = data.ai_config || { provider: 'gemini', configured: false };
       if (data.profile) {
@@ -216,6 +228,17 @@ class LexiQuestApp {
         } else {
           dueBadge.hidden = true;
         }
+      }
+    }
+    const grBadge = document.querySelector('#nav-grammar-badge');
+    if (grBadge) {
+      const gr = this.state.activeGrammar;
+      if (gr && gr.drillItems?.length && Number(gr.drillIdx || 0) < gr.drillItems.length) {
+        grBadge.textContent = `▶ ${Number(gr.drillIdx || 0) + 1}/${gr.drillItems.length}`;
+        grBadge.style.background = 'var(--emerald)';
+        grBadge.hidden = false;
+      } else {
+        grBadge.hidden = true;
       }
     }
     if (upd?.current_version) {

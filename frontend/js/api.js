@@ -163,4 +163,7 @@ export const api = {
   generateGrammarExercises: (payload) => request('/api/grammar/exercises', { method: 'POST', body: payload }),
   checkGrammarSentence: (payload) => request('/api/grammar/check-sentence', { method: 'POST', body: payload }),
   completeGrammarSession: (results) => request('/api/grammar/complete', { method: 'POST', body: { results } }),
+  getActiveGrammar: () => request('/api/grammar/active'),
+  saveActiveGrammar: (state) => request('/api/grammar/active', { method: 'PUT', body: state }),
+  clearActiveGrammar: () => request('/api/grammar/active', { method: 'DELETE' }),
 };
