@@ -231,17 +231,55 @@ class TTSService:
                 },
             },
         }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            method="POST",
-            headers={"Content-Type": "application/json", "User-Agent": "LexiQuest/1.5"},
-        )
+        body_bytes = json.dumps(payload).encode("utf-8")
+
+        def _call_tts_model(model_name: str) -> dict[str, Any]:
+            m_url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model_name, safe='')}:generateContent"
+                f"?key={urllib.parse.quote(api_key)}"
+            )
+            m_req = urllib.request.Request(
+                m_url,
+                data=body_bytes,
+                method="POST",
+                headers={"Content-Type": "application/json", "User-Agent": "LexiQuest/2.0"},
+            )
+            with urllib.request.urlopen(m_req, timeout=16.0) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+
         try:
-            with urllib.request.urlopen(req, timeout=16.0) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            data = _call_tts_model(GEMINI_TTS_MODEL)
         except urllib.error.HTTPError as he:
-            raise RuntimeError(f"Gemini TTS HTTP {he.code}") from he
+            if he.code == 404:
+                # Auto-discover any active Gemini *-tts model for this key
+                discovered_tts = ""
+                try:
+                    l_req = urllib.request.Request(
+                        f"https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key={urllib.parse.quote(api_key)}",
+                        headers={"User-Agent": "LexiQuest/2.0"},
+                    )
+                    with urllib.request.urlopen(l_req, timeout=8.0) as lr:
+                        ldata = json.loads(lr.read().decode("utf-8", errors="replace"))
+                    tts_cands = [
+                        str(m.get("name") or "").removeprefix("models/")
+                        for m in (ldata.get("models") or [])
+                        if "tts" in str(m.get("name") or "").lower()
+                        and "generateContent" in (m.get("supportedGenerationMethods") or [])
+                    ]
+                    if tts_cands:
+                        tts_cands.sort(reverse=True)
+                        discovered_tts = tts_cands[0]
+                except Exception:
+                    pass
+                if discovered_tts and discovered_tts != GEMINI_TTS_MODEL:
+                    try:
+                        data = _call_tts_model(discovered_tts)
+                    except Exception as exc2:
+                        raise RuntimeError(f"Gemini TTS ({discovered_tts}): {exc2}") from exc2
+                else:
+                    raise RuntimeError(f"Gemini TTS HTTP {he.code}") from he
+            else:
+                raise RuntimeError(f"Gemini TTS HTTP {he.code}") from he
         except Exception as exc:
             raise RuntimeError(f"Gemini TTS недоступний: {exc}") from exc
 
