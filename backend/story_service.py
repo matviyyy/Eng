@@ -13,6 +13,7 @@ from backend.text_analyzer import word_stem_forms
 
 STORY_GENRES: list[dict[str, str]] = [
     {"id": "detective", "label": "🕵️ Детектив / Загадка", "prompt_en": "an engaging modern mystery/detective story with a clever twist"},
+    {"id": "fantasy", "label": "🐉 Фентезі / Магія", "prompt_en": "a vivid, imaginative fantasy story with magic, memorable characters, and an intriguing quest"},
     {"id": "daily", "label": "☕ Повсякденне життя", "prompt_en": "a warm, relatable slice-of-life story with natural dialogue"},
     {"id": "adventure", "label": "🧭 Пригоди / Подорож", "prompt_en": "an exciting travel or adventure story with vivid scenes"},
     {"id": "scifi", "label": "🚀 Sci-Fi / Майбутнє", "prompt_en": "an imaginative near-future sci-fi story"},

@@ -143,5 +143,50 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
 
+  if (msg.type === 'LQ_SEND_YT_FROM_TAB') {
+    const tid = msg.tabId;
+    if (!tid) {
+      sendResponse({ ok: false, error: 'Немає активної вкладки YouTube.' });
+      return false;
+    }
+    (async () => {
+      try {
+        const extRes = await new Promise((resolve) => {
+          chrome.tabs.sendMessage(tid, { type: 'LQ_EXTRACT_YT_SUBS' }, (r) => {
+            if (chrome.runtime.lastError) {
+              resolve({
+                ok: false,
+                error:
+                  'Онови вкладку YouTube (F5) один раз після оновлення розширення — і натисни знову.',
+              });
+            } else {
+              resolve(r || { ok: false, error: 'Немає відповіді від вкладки YouTube.' });
+            }
+          });
+        });
+
+        if (!extRes?.ok || !extRes.payload) {
+          sendResponse({ ok: false, error: extRes?.error || 'Не вдалося прочитати субтитри.' });
+          return;
+        }
+
+        const apiData = await callLexiApi('/api/cinema/youtube/import-subtitles', 'POST', extRes.payload);
+        const { base } = await getApiConfig();
+        const vid = extRes.payload.video_id;
+        chrome.tabs.create({ url: `${base}/?open_yt=${encodeURIComponent(vid)}` });
+        sendResponse({ ok: true, imported_count: apiData?.imported_count || 0, video_id: vid });
+      } catch (err) {
+        const isOffline = /Failed to fetch|NetworkError|ERR_CONNECTION_REFUSED/i.test(String(err?.message || err));
+        sendResponse({
+          ok: false,
+          error: isOffline
+            ? 'LexiQuest не запущено на 127.0.0.1:8795. Запусти LexiQuest.vbs!'
+            : String(err?.message || err),
+        });
+      }
+    })();
+    return true;
+  }
+
   return false;
 });

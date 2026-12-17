@@ -67,10 +67,14 @@ def extract_youtube_id(raw: str) -> str:
 
 def _clean_caption_text(raw: str) -> str:
     txt = html_mod.unescape(raw or "")
+    txt = txt.replace("\u200b", "").replace("\ufeff", "")
     txt = re.sub(r"<[^>]+>", " ", txt)
     txt = re.sub(r"\{\\[^}]+\}", "", txt)  # ASS style overrides
     txt = txt.replace("\r", " ").replace("\n", " ")
     txt = re.sub(r"\s+", " ", txt).strip()
+    # Skip pure non-speech tags like [Music], [Applause], (Laughter), ♪
+    if re.fullmatch(r"(?:\[[^\]]{1,24}\]|\([^)]{1,24}\)|[♪♫\s.,!?-]+)+", txt):
+        return ""
     return txt
 
 
@@ -117,6 +121,85 @@ def parse_srt_vtt_cues(raw_text: str) -> list[dict[str, Any]]:
         cues.append({"start": start, "end": end, "text": body})
     cues.sort(key=lambda c: c["start"])
     return cues
+
+
+def _parse_simple_timestamp(ts: str) -> float | None:
+    """Parses YouTube transcript timestamps like 0:04, 12:35, or 1:02:15 into seconds."""
+    m = re.fullmatch(r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})", (ts or "").strip())
+    if not m:
+        return None
+    h = int(m.group(1) or 0)
+    mi = int(m.group(2) or 0)
+    sec = int(m.group(3) or 0)
+    if mi >= 60 or sec >= 60:
+        return None
+    return float(h * 3600 + mi * 60 + sec)
+
+
+def parse_youtube_transcript_or_srt(raw_text: str) -> list[dict[str, Any]]:
+    """
+    Parses manually pasted OR extension-exported subtitles from:
+      1) YouTube timedtext XML / JSON3, OR
+      2) Standard .srt / .vtt files, OR
+      3) YouTube's built-in 'Show transcript' copy-paste (e.g. '0:00\\nHello...' or '0:00 Hello...').
+    """
+    stripped = (raw_text or "").lstrip("\ufeff").strip()
+    if stripped.startswith("{") or stripped.startswith("<?xml") or stripped.startswith("<timedtext") or stripped.startswith("<transcript"):
+        yt_cues = _parse_youtube_timedtext(stripped)
+        if yt_cues:
+            return yt_cues
+
+    cues = parse_srt_vtt_cues(raw_text)
+    if cues:
+        return cues
+
+    text = (raw_text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [ln.strip() for ln in text.split("\n")]
+    ts_only_re = re.compile(r"^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})$")
+    ts_inline_re = re.compile(r"^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\s+(.+)$")
+
+    raw_items: list[tuple[float, list[str]]] = []
+    for ln in lines:
+        if not ln:
+            continue
+        m_only = ts_only_re.match(ln)
+        if m_only:
+            t = _parse_simple_timestamp(ln)
+            if t is not None:
+                raw_items.append((t, []))
+                continue
+        m_inl = ts_inline_re.match(ln)
+        if m_inl:
+            t_str = ln[: ln.find(m_inl.group(4))].strip()
+            t = _parse_simple_timestamp(t_str)
+            if t is not None:
+                raw_items.append((t, [m_inl.group(4).strip()]))
+                continue
+        if raw_items:
+            raw_items[-1][1].append(ln)
+
+    parsed: list[dict[str, Any]] = []
+    for start_s, parts in raw_items:
+        clean = _clean_caption_text(" ".join(parts))
+        if not clean:
+            continue
+        parsed.append({"start": round(start_s, 3), "end": round(start_s + 4.0, 3), "text": clean})
+
+    if not parsed:
+        return []
+
+    parsed.sort(key=lambda c: c["start"])
+    for i in range(len(parsed)):
+        if i + 1 < len(parsed):
+            nxt = parsed[i + 1]["start"]
+            if nxt > parsed[i]["start"] + 0.4:
+                parsed[i]["end"] = round(min(nxt - 0.05, parsed[i]["start"] + 12.0), 3)
+            else:
+                parsed[i]["end"] = round(parsed[i]["start"] + 2.5, 3)
+        else:
+            est = max(2.5, min(10.0, len(parsed[i]["text"]) * 0.07 + 1.5))
+            parsed[i]["end"] = round(parsed[i]["start"] + est, 3)
+    return parsed
 
 
 def _parse_youtube_timedtext(raw_body: str) -> list[dict[str, Any]]:
@@ -246,6 +329,51 @@ class CinemaService:
             "cached": False,
         }
 
+    def import_manual_subtitles(
+        self,
+        url_or_id: str,
+        profile_id: int,
+        raw_text: str,
+        *,
+        raw_uk: str = "",
+        title: str = "",
+        channel: str = "",
+        duration_sec: int = 0,
+        caption_source: str = "manual_import",
+    ) -> dict[str, Any]:
+        """Imports user-pasted transcript, .srt/.vtt, or signed-in Chrome extension YouTube subtitles."""
+        vid = extract_youtube_id(url_or_id)
+        if not vid:
+            raise ValueError("Не вдалося розпізнати ID YouTube-відео.")
+        cues = parse_youtube_transcript_or_srt(raw_text)
+        if not cues:
+            raise ValueError(
+                "Не знайдено реплік із таймкодами. Встав текст із YouTube «Показати текст відео» (формат 0:00 ...) або .SRT/.VTT."
+            )
+        uk_cues = parse_youtube_transcript_or_srt(raw_uk) if (raw_uk or "").strip() else []
+        existing = self.db.get_youtube_video(vid, profile_id) or {}
+        final_title = (title or "").strip() or existing.get("title") or f"YouTube ({vid})"
+        final_channel = (channel or "").strip() or existing.get("channel") or "YouTube"
+        final_duration = int(duration_sec or existing.get("duration_sec") or 0)
+        if not final_duration and cues:
+            final_duration = int(cues[-1]["end"] + 2)
+        saved = self.db.upsert_youtube_video({
+            "video_id": vid,
+            "title": final_title,
+            "channel": final_channel,
+            "duration_sec": final_duration,
+            "thumbnail_url": existing.get("thumbnail_url") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+            "cues": cues,
+            "uk_cues": uk_cues or (existing.get("uk_cues") or []),
+            "caption_source": caption_source or "manual_import",
+        })
+        full = self.db.get_youtube_video(vid, profile_id) or saved
+        return {
+            "video": full,
+            "known_words": self.db.get_known_words_map(profile_id),
+            "imported_count": len(cues),
+        }
+
     def _fetch_youtube_player_and_captions(self, vid: str) -> dict[str, Any]:
         watch_url = f"https://www.youtube.com/watch?v={vid}&hl=en"
         req = urllib.request.Request(
@@ -268,6 +396,7 @@ class CinemaService:
         channel = ""
         duration_sec = 0
         tracks: list[dict[str, Any]] = []
+        playability_status = ""
 
         if m_key:
             key = m_key.group(1)
@@ -293,6 +422,8 @@ class CinemaService:
             try:
                 with urllib.request.urlopen(ireq, timeout=10) as ir:
                     pdata = json.loads(ir.read().decode("utf-8", errors="replace"))
+                ps = pdata.get("playabilityStatus") or {}
+                playability_status = str(ps.get("status") or "").upper()
                 vd = pdata.get("videoDetails") or {}
                 title = str(vd.get("title") or "").strip()
                 channel = str(vd.get("author") or "").strip()
@@ -305,6 +436,30 @@ class CinemaService:
                 )
             except Exception:
                 pass
+
+        # Fallback: extract ytInitialPlayerResponse directly from watch page HTML for public videos
+        if not tracks:
+            m_init = re.search(r"var ytInitialPlayerResponse\s*=\s*(\{.*?\});\s*(?:var|</script>)", html_str)
+            if m_init:
+                try:
+                    init_data = json.loads(m_init.group(1))
+                    init_ps = str((init_data.get("playabilityStatus") or {}).get("status") or "").upper()
+                    if not playability_status and init_ps:
+                        playability_status = init_ps
+                    vd2 = init_data.get("videoDetails") or {}
+                    title = title or str(vd2.get("title") or "").strip()
+                    channel = channel or str(vd2.get("author") or "").strip()
+                    duration_sec = duration_sec or int(vd2.get("lengthSeconds") or 0)
+                    init_tracks = (
+                        init_data.get("captions", {})
+                        .get("playerCaptionsTracklistRenderer", {})
+                        .get("captionTracks", [])
+                        or []
+                    )
+                    if init_tracks:
+                        tracks = init_tracks
+                except Exception:
+                    pass
 
         # Fallback title via oEmbed if Innertube didn't provide it
         if not title:
@@ -319,7 +474,7 @@ class CinemaService:
         uk_tracks = [t for t in tracks if str(t.get("languageCode", "")).lower().startswith("uk")]
 
         chosen_en = (en_manual[0] if en_manual else (en_asr[0] if en_asr else (tracks[0] if tracks else None)))
-        caption_source = "none"
+        caption_source = "youtube_login_required" if (not tracks and playability_status == "LOGIN_REQUIRED") else "none"
         en_cues: list[dict[str, Any]] = []
         uk_cues: list[dict[str, Any]] = []
 

@@ -42,6 +42,14 @@ class LexiQuestApp {
     this.bindShellEvents();
     const ok = await this.refreshBootstrap();
     if (!ok) return;
+    // Deep-link from Chrome Extension: /?open_yt=<videoId> opens that video right in YouTube Cinema!
+    const openYt = new URLSearchParams(window.location.search).get('open_yt');
+    if (openYt) {
+      try { window.history.replaceState({}, '', '/'); } catch {}
+      await this.navigate('cinema', { videoId: openYt });
+      this.checkAutoUpdatesInBackground();
+      return;
+    }
     // Auto-resume an unfinished game or grammar drill if the app was closed mid-session!
     const saved = this.state.activeGame;
     const savedGr = this.state.activeGrammar;

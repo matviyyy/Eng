@@ -144,6 +144,8 @@ export const api = {
   listYoutubeVideos: () => request('/api/cinema/youtube'),
   loadYoutubeVideo: (url, forceRefresh = false) =>
     request('/api/cinema/youtube/load', { method: 'POST', body: { url, force_refresh: forceRefresh } }),
+  importYoutubeSubtitles: (videoId, rawText) =>
+    request('/api/cinema/youtube/import-subtitles', { method: 'POST', body: { video_id: videoId, raw_text: rawText } }),
   saveYoutubeProgress: (payload) =>
     request('/api/cinema/youtube/progress', { method: 'POST', body: payload }),
   deleteYoutubeVideo: (videoId) =>

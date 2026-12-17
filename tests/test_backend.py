@@ -1260,11 +1260,12 @@ class LexiQuestTestSuite(unittest.TestCase):
     def test_16_stage6_extension_v2_integrity(self):
         ext_dir = APP_ROOT / "extension"
         manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "2.0.0")
-        js_list = manifest["content_scripts"][0]["js"]
+        self.assertTrue(str(manifest["version"]).startswith("2."))
+        js_list = [js for entry in manifest["content_scripts"] for js in entry.get("js", [])]
         self.assertIn("content.js", js_list)
         self.assertIn("web_translator.js", js_list)
-        for fname in ("background.js", "content.js", "web_translator.js", "popup.html", "popup.js"):
+        self.assertIn("youtube_bridge.js", js_list)
+        for fname in ("background.js", "content.js", "web_translator.js", "youtube_bridge.js", "popup.html", "popup.js"):
             fpath = ext_dir / fname
             self.assertTrue(fpath.is_file(), f"Missing extension file: {fname}")
             self.assertGreater(fpath.stat().st_size, 500)

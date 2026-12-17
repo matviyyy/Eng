@@ -11,6 +11,8 @@ import re
 from collections import Counter
 from typing import Any
 
+from backend.cefr_baseline import A1_B1_BASELINE
+
 
 # Irregular verb / noun / adjective forms -> canonical lemma
 IRREGULAR_LEMMAS: dict[str, str] = {
@@ -101,6 +103,77 @@ A1_CORE_WORDS: set[str] = {
 _TOKEN_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 
+# Combined A1 + A2 + B1 baseline vocabulary (~3,700 lemmas) so i+1 Radar & Pre-teach
+# focus strictly on B2-C2 vocabulary rather than elementary/intermediate words.
+BASELINE_A1_B1: frozenset[str] = A1_B1_BASELINE | frozenset(A1_CORE_WORDS)
+
+
+def _is_inflected_in_set(word: str, known_set: set[str] | frozenset[str]) -> bool:
+    """Checks whether `word` is a regular inflection/derivation (-ed/-ing/-er/-est/-ly/-ness/-ful/-less) of a known root."""
+    w = (word or "").lower()
+    if not w:
+        return False
+    if w in known_set:
+        return True
+    # Regular -s / -es / -ies
+    if len(w) > 4 and w.endswith("ies") and (w[:-3] + "y") in known_set:
+        return True
+    if len(w) > 4 and w.endswith("es") and (w[:-2] in known_set or w[:-1] in known_set):
+        return True
+    if len(w) > 3 and w.endswith("s") and w[:-1] in known_set:
+        return True
+    # Regular -ed / -ied / doubled consonant / silent-e
+    if len(w) > 4 and w.endswith("ied") and (w[:-3] + "y") in known_set:
+        return True
+    if len(w) > 4 and w.endswith("ed"):
+        stem = w[:-2]
+        if stem in known_set or (stem + "e") in known_set:
+            return True
+        if len(stem) >= 3 and stem[-1] == stem[-2] and stem[:-1] in known_set:
+            return True
+    # Regular -ing / doubled consonant / silent-e
+    if len(w) > 5 and w.endswith("ing"):
+        stem = w[:-3]
+        if stem in known_set or (stem + "e") in known_set:
+            return True
+        if len(stem) >= 3 and stem[-1] == stem[-2] and stem[:-1] in known_set:
+            return True
+    # Comparatives & superlatives (-er, -ier, -est, -iest)
+    if len(w) > 4 and w.endswith("ier") and (w[:-3] + "y") in known_set:
+        return True
+    if len(w) > 5 and w.endswith("iest") and (w[:-4] + "y") in known_set:
+        return True
+    if len(w) > 4 and w.endswith("er"):
+        stem = w[:-2]
+        if stem in known_set or (stem + "e") in known_set:
+            return True
+        if len(stem) >= 3 and stem[-1] == stem[-2] and stem[:-1] in known_set:
+            return True
+    if len(w) > 5 and w.endswith("est"):
+        stem = w[:-3]
+        if stem in known_set or (stem + "e") in known_set:
+            return True
+        if len(stem) >= 3 and stem[-1] == stem[-2] and stem[:-1] in known_set:
+            return True
+    # Common productive A1-B1 adverb/noun/adjective suffixes (-ly, -ily, -ness, -ful, -less, -ment, -able, -ible)
+    if len(w) > 5 and w.endswith("ily") and (w[:-3] + "y") in known_set:
+        return True
+    if len(w) > 4 and w.endswith("ly"):
+        stem = w[:-2]
+        if stem in known_set or (stem + "e") in known_set or (stem + "le") in known_set:
+            return True
+        if stem.endswith("al") and stem[:-2] in known_set:
+            return True
+    if len(w) > 6 and w.endswith("iness") and (w[:-5] + "y") in known_set:
+        return True
+    if len(w) > 5 and w.endswith("ness") and w[:-4] in known_set:
+        return True
+    if len(w) > 5 and w.endswith(("ful", "less")):
+        stem = w[:-3] if w.endswith("ful") else w[:-4]
+        if stem in known_set or (stem.endswith("i") and (stem[:-1] + "y") in known_set):
+            return True
+    return False
+
 
 def lemmatize_en(word: str) -> str:
     """Fast pure-Python rule + irregular lemmatizer for English tokens."""
@@ -142,6 +215,10 @@ def lemmatize_en(word: str) -> str:
     # -ing forms
     if len(w) > 5 and w.endswith("ing"):
         stem = w[:-3]
+        if (stem + "e") in BASELINE_A1_B1:
+            return stem + "e"
+        if stem in BASELINE_A1_B1:
+            return stem
         if len(stem) >= 3 and stem[-1] == stem[-2] and stem[-1] not in "lsz":
             return stem[:-1]
         if stem.endswith(("at", "iv", "ak", "ic", "iz", "ag", "ov", "us", "av", "id", "in", "it", "op")):
@@ -153,6 +230,10 @@ def lemmatize_en(word: str) -> str:
         return w[:-3] + "y"
     if len(w) > 4 and w.endswith("ed"):
         stem = w[:-2]
+        if (stem + "e") in BASELINE_A1_B1:
+            return stem + "e"
+        if stem in BASELINE_A1_B1:
+            return stem
         if len(stem) >= 3 and stem[-1] == stem[-2] and stem[-1] not in "lsz":
             return stem[:-1]
         return stem
@@ -225,7 +306,7 @@ def analyze_text_coverage(
         if " " not in wl:
             vocab_lemmas.add(lemmatize_en(wl))
 
-    known_set = A1_CORE_WORDS | vocab_exact | vocab_lemmas | extra_known
+    known_set = set(BASELINE_A1_B1) | vocab_exact | vocab_lemmas | extra_known
 
     total_tokens = 0
     known_tokens = 0
@@ -247,18 +328,24 @@ def analyze_text_coverage(
             tokens = _TOKEN_RE.findall(s_clean)
             for idx, tok in enumerate(tokens):
                 low = tok.lower()
-                if len(low) <= 1:
+                if len(low) <= 2:
                     continue
                 # Skip obvious proper names (capitalized mid-sentence, not in vocab)
-                is_mid_proper = idx > 0 and tok[0].isupper() and not tok.isupper() and low not in A1_CORE_WORDS and low not in vocab_exact
+                is_mid_proper = idx > 0 and tok[0].isupper() and not tok.isupper() and low not in BASELINE_A1_B1 and low not in vocab_exact
                 lemma = lemmatize_en(low)
-                if not lemma or len(lemma) <= 1:
+                if not lemma or len(lemma) <= 2:
                     continue
 
                 total_tokens += 1
                 unique_all.add(lemma)
 
-                if low in known_set or lemma in known_set or is_mid_proper:
+                if (
+                    low in known_set
+                    or lemma in known_set
+                    or is_mid_proper
+                    or _is_inflected_in_set(low, known_set)
+                    or _is_inflected_in_set(lemma, known_set)
+                ):
                     known_tokens += 1
                     unique_known.add(lemma)
                 else:
@@ -271,8 +358,11 @@ def analyze_text_coverage(
     coverage_pct = round((known_tokens / total_tokens) * 100.0, 1) if total_tokens > 0 else 100.0
     unique_unknown = max(0, len(unique_all) - len(unique_known))
 
+    # Strictly sorted from most repeated to least repeated (B2-C2 unknown words only)
+    ranked_unknown = sorted(unknown_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    limit = max(1, min(40, int(top_n or 20)))
     top_unknown: list[dict[str, Any]] = []
-    for lemma, cnt in unknown_counts.most_common(max(1, min(30, int(top_n or 15)))):
+    for lemma, cnt in ranked_unknown[:limit]:
         surf = unknown_surface.get(lemma, lemma)
         # Prefer lemma when surface is a simple plural/past form of >=4 chars
         display_word = lemma if (len(lemma) >= 3 and lemma != surf and surf.startswith(lemma[:3])) else surf
@@ -284,6 +374,7 @@ def analyze_text_coverage(
                 "count": cnt,
                 "context_sentence": unknown_context.get(lemma, ""),
                 "in_vocabulary": display_word.lower() in vocab_exact or lemma in vocab_exact,
+                "cefr_band": "B2–C2",
             }
         )
 

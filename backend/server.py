@@ -1206,7 +1206,7 @@ def make_handler(ctx: AppContext):
 
                 known_map = ctx.db.get_known_words_map(pid)
                 known_lemmas = ctx.db.get_user_known_lemmas(pid)
-                top_n = max(5, min(25, int(body.get("top_n", 15) or 15)))
+                top_n = max(5, min(40, int(body.get("top_n", 20) or 20)))
                 analysis = analyze_text_coverage(blocks, known_map, known_lemmas, top_n=top_n)
 
                 # Attach exact YouTube cue timestamps to each top_unknown item when analyzing a video!
@@ -1280,6 +1280,29 @@ def make_handler(ctx: AppContext):
                     return
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, 502)
+                    return
+                self._send_json(res)
+                return
+
+            if path == "/api/cinema/youtube/import-subtitles":
+                url_or_id = str(body.get("video_id") or body.get("url") or "")
+                raw_text = str(body.get("raw_text") or "")
+                try:
+                    res = ctx.cinema.import_manual_subtitles(
+                        url_or_id,
+                        pid,
+                        raw_text,
+                        raw_uk=str(body.get("raw_uk") or ""),
+                        title=str(body.get("title") or ""),
+                        channel=str(body.get("channel") or ""),
+                        duration_sec=int(body.get("duration_sec") or 0),
+                        caption_source=str(body.get("caption_source") or "manual_import"),
+                    )
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400)
+                    return
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 500)
                     return
                 self._send_json(res)
                 return

@@ -14,6 +14,35 @@
     return;
   }
 
+  // If this is a YouTube embed iframe INSIDE LexiQuest's own YouTube-Кіно (localhost/LAN:8795),
+  // DO NOT attach a duplicate Kinogo overlay — instead forward LexiQuest hotkeys up to the parent window!
+  const isYtHost = /(?:^|\.)youtube(?:-nocookie)?\.com$/i.test(location.hostname);
+  const isLexiEmbeddedYt =
+    window !== window.top &&
+    isYtHost &&
+    /^\/embed\//.test(location.pathname) &&
+    /:8795(?:\/|$)/.test(document.referrer || '');
+
+  if (isLexiEmbeddedYt) {
+    const FORWARD_CODES = new Set([
+      'Space', 'KeyS', 'KeyU', 'KeyR', 'KeyA', 'KeyD', 'BracketLeft', 'BracketRight', 'Escape',
+    ]);
+    window.addEventListener('keydown', (ev) => {
+      if (ev.ctrlKey || ev.altKey || ev.metaKey) return;
+      const isSyncArrow = ev.shiftKey && (ev.code === 'ArrowLeft' || ev.code === 'ArrowRight');
+      if (!FORWARD_CODES.has(ev.code) && !isSyncArrow) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      try {
+        window.parent.postMessage(
+          { type: 'LQ_IFRAME_KEY', code: ev.code, key: ev.key, shiftKey: ev.shiftKey },
+          '*'
+        );
+      } catch {}
+    }, true);
+    return;
+  }
+
   // 1. Top frame: capture movie title (especially on Kinogo!) and share with nested video iframes
   if (window === window.top) {
     function sendTopMeta() {
@@ -450,9 +479,12 @@
 
     seekCue(idx) {
       if (idx < 0 || idx >= this.cues.length) return;
-      this.video.currentTime = Math.max(0, this.cues[idx].start - this.syncOffset - 0.05);
+      this.video.currentTime = Math.max(0, this.cues[idx].start - this.syncOffset + 0.02);
       if (this.subtitleMode === 'peek' && this.peekCueIdx >= 0) {
         this.peekCueIdx = idx;
+      }
+      if (this.subtitleMode !== 'dual') {
+        this.peekUkVisible = false;
       }
       this.updateActiveCue(true);
     }
@@ -465,7 +497,10 @@
     }
 
     bindHotkeys() {
-      window.addEventListener('keydown', (ev) => {
+      if (this._keyHandler) {
+        window.removeEventListener('keydown', this._keyHandler, true);
+      }
+      this._keyHandler = (ev) => {
         if (!this.cues.length) return;
         const path = ev.composedPath ? ev.composedPath() : [ev.target];
         const firstEl = path[0];
@@ -474,43 +509,65 @@
         }
         if (ev.ctrlKey || ev.altKey || ev.metaKey) return;
 
-        const k = ev.key.toLowerCase();
-        if (ev.shiftKey && ev.key === 'ArrowLeft') {
+        const code = ev.code || '';
+        const k = (ev.key || '').toLowerCase();
+        if (ev.shiftKey && (code === 'ArrowLeft' || ev.key === 'ArrowLeft')) {
           ev.preventDefault(); ev.stopPropagation();
           this.adjustSync(-0.25);
-        } else if (ev.shiftKey && ev.key === 'ArrowRight') {
+        } else if (ev.shiftKey && (code === 'ArrowRight' || ev.key === 'ArrowRight')) {
           ev.preventDefault(); ev.stopPropagation();
           this.adjustSync(0.25);
-        } else if (k === 's' || k === 'і' || k === 'ы') {
+        } else if (code === 'KeyS' || k === 's' || k === 'і' || k === 'ы') {
           ev.preventDefault(); ev.stopPropagation();
           this.triggerPeek(false);
-        } else if (k === 'u' || k === 'г') {
+        } else if (code === 'KeyU' || k === 'u' || k === 'г') {
           ev.preventDefault(); ev.stopPropagation();
           this.toggleUkLine();
-        } else if (k === 'r' || k === 'к') {
+        } else if (code === 'KeyR' || k === 'r' || k === 'к') {
           ev.preventDefault(); ev.stopPropagation();
           const cur = this.currentCueIdx >= 0 ? this.currentCueIdx : this.lastSpokenIdx;
           if (cur >= 0) this.seekCue(cur);
-        } else if (k === 'a' || k === 'ф') {
+        } else if (code === 'KeyA' || k === 'a' || k === 'ф') {
           ev.preventDefault(); ev.stopPropagation();
           const cur = this.currentCueIdx >= 0 ? this.currentCueIdx : this.lastSpokenIdx;
           if (cur > 0) this.seekCue(cur - 1);
-        } else if (k === 'd' || k === 'в') {
+        } else if (code === 'KeyD' || k === 'd' || k === 'в') {
           ev.preventDefault(); ev.stopPropagation();
           const cur = this.currentCueIdx >= 0 ? this.currentCueIdx : this.lastSpokenIdx;
           if (cur >= 0 && cur < this.cues.length - 1) this.seekCue(cur + 1);
-        } else if (ev.key === '[') {
+        } else if (code === 'Space' || ev.key === ' ') {
+          // Ensure Space toggles play/pause reliably even when focus is on our subtitle overlay!
+          const inOverlay = path.some((n) => n === this.host);
+          if (inOverlay) {
+            ev.preventDefault(); ev.stopPropagation();
+            if (this.video.paused) this.video.play().catch(() => {});
+            else this.video.pause();
+          }
+        } else if (code === 'BracketLeft' || ev.key === '[' || k === 'х') {
+          ev.preventDefault(); ev.stopPropagation();
           const r = Math.max(0.5, Math.round((this.video.playbackRate - 0.15) * 100) / 100);
           this.video.playbackRate = r;
           this.toast(`Швидкість: ${r}x`);
-        } else if (ev.key === ']') {
+        } else if (code === 'BracketRight' || ev.key === ']' || k === 'ї' || k === 'ъ') {
+          ev.preventDefault(); ev.stopPropagation();
           const r = Math.min(2.0, Math.round((this.video.playbackRate + 0.15) * 100) / 100);
           this.video.playbackRate = r;
           this.toast(`Швидкість: ${r}x`);
-        } else if (ev.key === 'Escape') {
+        } else if (code === 'Escape' || ev.key === 'Escape') {
           this.closePopover();
         }
-      }, true);
+      };
+      window.addEventListener('keydown', this._keyHandler, true);
+    }
+
+    destroy() {
+      if (this._keyHandler) {
+        window.removeEventListener('keydown', this._keyHandler, true);
+        this._keyHandler = null;
+      }
+      if (this.host) {
+        try { this.host.remove(); } catch {}
+      }
     }
 
     tokenize(text) {
@@ -1038,34 +1095,37 @@
     }
   }
 
-  function ensureAttached() {
+  function ensureAttached(forceOnYouTube = false) {
+    // On youtube.com watch pages, users use the 1-click "Відкрити в LexiQuest із субтитрами" button
+    // rather than Kinogo's OpenSubtitles overlay, so don't clutter YouTube's player unless explicitly requested.
+    if (isYtHost && !forceOnYouTube && !activeOverlay) return;
     const vid = findPrimaryVideo();
     if (!vid) return;
     if (activeOverlay && activeOverlay.video === vid && document.contains(activeOverlay.host)) {
       return;
     }
-    if (activeOverlay && activeOverlay.host) {
-      try { activeOverlay.host.remove(); } catch {}
+    if (activeOverlay) {
+      try { activeOverlay.destroy(); } catch {}
     }
     activeOverlay = new VideoSubtitleOverlay(vid);
   }
 
   // Watch for dynamic HTML5 <video> players (Kinogo embeds load players asynchronously!)
-  ensureAttached();
-  const observer = new MutationObserver(() => ensureAttached());
+  ensureAttached(false);
+  const observer = new MutationObserver(() => ensureAttached(false));
   observer.observe(document.documentElement, { childList: true, subtree: true });
-  setInterval(ensureAttached, 2000);
+  setInterval(() => ensureAttached(false), 2000);
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg || !msg.type) return;
     if (msg.type === 'LQ_OPEN_DRAWER') {
-      ensureAttached();
+      ensureAttached(true);
       if (activeOverlay) {
         activeOverlay.drawerOpen = true;
         activeOverlay.renderDrawer();
       }
     } else if (msg.type === 'LQ_LOAD_CUES') {
-      ensureAttached();
+      ensureAttached(true);
       if (activeOverlay) {
         activeOverlay.setSubtitles(msg.cues || [], msg.ukCues || [], msg.movieTitle || '', msg.subtitleMode || 'peek');
       }

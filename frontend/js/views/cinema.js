@@ -21,6 +21,7 @@ let ytApiPromise = null;
 let activeYtPlayer = null;
 let pollTimer = null;
 let cinemaKeyHandler = null;
+let cinemaMsgHandler = null;
 let progressSaveTimer = null;
 
 export function cleanupCinemaListeners() {
@@ -34,8 +35,12 @@ export function cleanupCinemaListeners() {
     progressSaveTimer = null;
   }
   if (cinemaKeyHandler) {
-    window.removeEventListener('keydown', cinemaKeyHandler);
+    window.removeEventListener('keydown', cinemaKeyHandler, true);
     cinemaKeyHandler = null;
+  }
+  if (cinemaMsgHandler) {
+    window.removeEventListener('message', cinemaMsgHandler);
+    cinemaMsgHandler = null;
   }
   if (activeYtPlayer) {
     try { activeYtPlayer.destroy(); } catch {}
@@ -112,6 +117,7 @@ export async function renderCinemaView(container, app, params = {}) {
   let lastPrefetchBlock = -1;
   let transcriptQuery = '';
   let activeWatchSec = 0;
+  let seekLockUntil = 0;
 
   async function refreshHub() {
     const res = await api.listYoutubeVideos();
@@ -252,7 +258,8 @@ export async function renderCinemaView(container, app, params = {}) {
   function seekToCue(idx, autoPlay = true) {
     const cues = activeVideo?.cues || [];
     if (idx < 0 || idx >= cues.length || !activeYtPlayer) return;
-    const target = Math.max(0, cues[idx].start - syncOffset - 0.05);
+    const target = Math.max(0, cues[idx].start - syncOffset + 0.02);
+    seekLockUntil = Date.now() + 480;
     try {
       activeYtPlayer.seekTo(target, true);
       if (autoPlay) activeYtPlayer.playVideo();
@@ -262,8 +269,12 @@ export async function renderCinemaView(container, app, params = {}) {
     if (prefs.subtitleMode === 'peek' && peekCueIdx >= 0) {
       peekCueIdx = idx;
     }
+    if (prefs.subtitleMode !== 'dual') {
+      peekUkVisible = false;
+    }
     updateSubtitleStage();
     highlightTranscriptRow(idx, true);
+    prefetchUpcomingCues(idx);
   }
 
   function saveProgressNow(savedDelta = 0) {
@@ -285,11 +296,30 @@ export async function renderCinemaView(container, app, params = {}) {
 
     const cues = activeVideo.cues || [];
     if (!cues.length) {
+      const isLoginGate = activeVideo.caption_source === 'youtube_login_required';
+      const ytUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(activeVideo.video_id)}`;
       stage.innerHTML = `
-        <div style="text-align:center; padding:12px 0; color:var(--text-secondary); font-size:13.5px;">
-          ⚠️ У цього відео YouTube вимкнув субтитри. Спробуй інше англомовне відео з субтитрами (CC).
+        <div style="text-align:center; padding:10px 4px; color:var(--text-secondary); font-size:13.5px; line-height:1.55;">
+          ${isLoginGate ? `
+            <div style="margin-bottom:8px;">
+              🔒 <strong>YouTube обмежив це відео для анонімних запитів</strong> (вимагає вхід в акаунт для захисту спільноти), тому сервер не може завантажити субтитри автоматично — навіть якщо в браузері вони є.
+            </div>
+          ` : `
+            <div style="margin-bottom:8px;">
+              ⚠️ У цього відео YouTube не віддав автоматичні субтитри.
+            </div>
+          `}
+          <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-top:8px;">
+            <button class="btn btn-primary btn-sm" id="cin-open-import-subs">📋 Вставити транскрипт з YouTube / .SRT</button>
+            <a class="btn btn-secondary btn-sm" href="${ytUrl}" target="_blank" rel="noopener">🔗 Відкрити відео на YouTube</a>
+          </div>
+          <div style="font-size:12px; color:var(--text-muted); margin-top:8px;">
+            💡 <strong>Найшвидше (1 клік):</strong> відкрий це відео на YouTube і натисни іконку розширення <strong>LexiQuest Everywhere</strong> → <strong>«🎬 Відкрити в LexiQuest із субтитрами»</strong>.<br/>
+            Або вручну: на YouTube → <strong>«…ще»</strong> під описом → <strong>«Показати текст відео»</strong> → скопіюй і встав сюди.
+          </div>
         </div>
       `;
+      stage.querySelector('#cin-open-import-subs')?.addEventListener('click', () => openImportSubtitlesModal());
       return;
     }
 
@@ -331,9 +361,10 @@ export async function renderCinemaView(container, app, params = {}) {
 
     const showUk = prefs.subtitleMode === 'dual' || peekUkVisible;
     const cachedUk = showUk ? (ukCache.get(shownIdx) || findMatchingUkCue(cue)) : '';
+    const isSilentGap = currentCueIdx === -1 && lastSpokenCueIdx === shownIdx;
 
     stage.innerHTML = `
-      <div class="cinema-sub-active" data-itxt-block="1">
+      <div class="cinema-sub-active" data-itxt-block="1" style="${isSilentGap ? 'opacity:0.86;' : ''}">
         <div class="cinema-sub-en" id="cin-sub-en-line">
           ${renderInteractiveText(cue.text, knownWords, true)}
         </div>
@@ -450,11 +481,17 @@ export async function renderCinemaView(container, app, params = {}) {
     }
 
     const cues = activeVideo.cues || [];
-    const srcLabel = activeVideo.caption_source?.includes('manual')
-      ? 'YouTube (ручні EN)'
-      : activeVideo.caption_source?.includes('asr')
-        ? 'YouTube (авто EN)'
-        : 'Без субтитрів';
+    const srcLabel = activeVideo.caption_source === 'manual_import'
+      ? 'Імпортовані субтитри'
+      : activeVideo.caption_source?.endsWith('_ext')
+        ? 'YouTube (із розширення)'
+        : activeVideo.caption_source === 'youtube_login_required'
+          ? 'YouTube вимагає вхід'
+          : activeVideo.caption_source?.includes('manual')
+            ? 'YouTube (ручні EN)'
+            : activeVideo.caption_source?.includes('asr')
+              ? 'YouTube (авто EN)'
+              : 'Без субтитрів';
 
     container.innerHTML = `
       <div class="cinema-stage">
@@ -480,6 +517,7 @@ export async function renderCinemaView(container, app, params = {}) {
               <button class="seg-btn ${prefs.subtitleMode === 'en' ? 'active' : ''}" data-smode="en">💬 Завжди EN</button>
               <button class="seg-btn ${prefs.subtitleMode === 'dual' ? 'active' : ''}" data-smode="dual">🇺🇦 EN + UK</button>
             </div>
+            <button class="btn btn-ghost btn-sm" id="cin-import-caps" title="Вставити транскрипт з YouTube або .SRT/.VTT">📋</button>
             <button class="btn btn-ghost btn-sm" id="cin-refresh-caps" title="Перезавантажити субтитри">↻</button>
           </div>
         </div>
@@ -503,11 +541,11 @@ export async function renderCinemaView(container, app, params = {}) {
             <!-- Cue Navigation & Learning Controls -->
             <div class="card cinema-controls-bar">
               <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
-                <button class="btn btn-secondary btn-sm" id="cin-prev" title="Попередня репліка (A)">⏮ <kbd class="kbd-mini">A</kbd></button>
-                <button class="btn btn-primary btn-sm" id="cin-repeat" title="Повторити поточну фразу (R)">🔁 Повтор <kbd class="kbd-mini">R</kbd></button>
-                <button class="btn btn-secondary btn-sm" id="cin-next" title="Наступна репліка (D)">⏭ <kbd class="kbd-mini">D</kbd></button>
-                <button class="btn btn-secondary btn-sm" id="cin-peek-btn" title="Відкрити / сховати поточний субтитр (S)">👁 Субтитр <kbd class="kbd-mini">S</kbd></button>
-                <button class="btn btn-secondary btn-sm" id="cin-uk-btn" title="Показати український переклад репліки (U)">🇺🇦 <kbd class="kbd-mini">U</kbd></button>
+                <button type="button" class="btn btn-secondary btn-sm" id="cin-prev" title="Попередня репліка (A)">⏮ <kbd class="kbd-mini">A</kbd></button>
+                <button type="button" class="btn btn-primary btn-sm" id="cin-repeat" title="Повторити поточну фразу (R)">🔁 Повтор <kbd class="kbd-mini">R</kbd></button>
+                <button type="button" class="btn btn-secondary btn-sm" id="cin-next" title="Наступна репліка (D)">⏭ <kbd class="kbd-mini">D</kbd></button>
+                <button type="button" class="btn btn-secondary btn-sm" id="cin-peek-btn" title="Відкрити / сховати поточний субтитр (S)">👁 Субтитр <kbd class="kbd-mini">S</kbd></button>
+                <button type="button" class="btn btn-secondary btn-sm" id="cin-uk-btn" title="Показати український переклад репліки (U)">🇺🇦 <kbd class="kbd-mini">U</kbd></button>
               </div>
 
               <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; font-size:12.5px;">
@@ -652,6 +690,11 @@ export async function renderCinemaView(container, app, params = {}) {
       renderHub();
     });
 
+    container.querySelector('#cin-import-caps')?.addEventListener('click', () => {
+      sfx.click();
+      openImportSubtitlesModal();
+    });
+
     container.querySelector('#cin-refresh-caps')?.addEventListener('click', () => {
       sfx.click();
       openVideo(activeVideo.video_id, true);
@@ -659,6 +702,7 @@ export async function renderCinemaView(container, app, params = {}) {
 
     container.querySelectorAll('[data-smode]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        btn.blur();
         sfx.click();
         prefs.subtitleMode = btn.dataset.smode;
         saveCinemaPrefs(prefs);
@@ -672,40 +716,48 @@ export async function renderCinemaView(container, app, params = {}) {
       });
     });
 
-    container.querySelector('#cin-prev')?.addEventListener('click', goPrevCue);
-    container.querySelector('#cin-repeat')?.addEventListener('click', repeatCurrentCue);
-    container.querySelector('#cin-next')?.addEventListener('click', goNextCue);
-    container.querySelector('#cin-peek-btn')?.addEventListener('click', () => triggerPeek(false));
-    container.querySelector('#cin-uk-btn')?.addEventListener('click', toggleUkLine);
+    container.querySelector('#cin-prev')?.addEventListener('click', (e) => { e.currentTarget.blur(); goPrevCue(); });
+    container.querySelector('#cin-repeat')?.addEventListener('click', (e) => { e.currentTarget.blur(); repeatCurrentCue(); });
+    container.querySelector('#cin-next')?.addEventListener('click', (e) => { e.currentTarget.blur(); goNextCue(); });
+    container.querySelector('#cin-peek-btn')?.addEventListener('click', (e) => { e.currentTarget.blur(); triggerPeek(false); });
+    container.querySelector('#cin-uk-btn')?.addEventListener('click', (e) => { e.currentTarget.blur(); toggleUkLine(); });
 
     container.querySelector('#cin-autopause')?.addEventListener('change', (e) => {
       prefs.autoPause = Boolean(e.target.checked);
       saveCinemaPrefs(prefs);
+      e.target.blur();
     });
     container.querySelector('#cin-pause-peek')?.addEventListener('change', (e) => {
       prefs.pauseOnPeek = Boolean(e.target.checked);
       saveCinemaPrefs(prefs);
+      e.target.blur();
     });
     container.querySelector('#cin-speed')?.addEventListener('change', (e) => {
       prefs.speed = Number(e.target.value) || 1.0;
       saveCinemaPrefs(prefs);
       try { activeYtPlayer?.setPlaybackRate(prefs.speed); } catch {}
+      e.target.blur();
     });
 
     function adjustSync(delta) {
       syncOffset = Math.round((syncOffset + delta) * 100) / 100;
       const el = container.querySelector('#cin-sync-val');
       if (el) el.textContent = `${syncOffset >= 0 ? '+' : ''}${syncOffset.toFixed(2)}с`;
+      app.toast(`Синхронізація: ${syncOffset >= 0 ? '+' : ''}${syncOffset.toFixed(2)}с`, 'info');
+      const t = getPlayerTime();
+      currentCueIdx = findCueIndexAt(t);
+      lastSpokenCueIdx = currentCueIdx >= 0 ? currentCueIdx : findLastSpokenIndexAt(t);
       updateSubtitleStage();
     }
-    container.querySelector('#cin-sync-dec')?.addEventListener('click', () => adjustSync(-0.25));
-    container.querySelector('#cin-sync-inc')?.addEventListener('click', () => adjustSync(0.25));
+    container.querySelector('#cin-sync-dec')?.addEventListener('click', (e) => { e.currentTarget.blur(); adjustSync(-0.25); });
+    container.querySelector('#cin-sync-inc')?.addEventListener('click', (e) => { e.currentTarget.blur(); adjustSync(0.25); });
 
     container.querySelector('#cin-toggle-blur')?.addEventListener('click', (e) => {
       prefs.hideTranscript = !prefs.hideTranscript;
       saveCinemaPrefs(prefs);
       e.target.textContent = prefs.hideTranscript ? '👁 Показати скрипт' : '🙈 Сховати (без спойлерів)';
       container.querySelector('#cin-transcript-list')?.classList.toggle('blurred', prefs.hideTranscript);
+      e.target.blur();
     });
 
     container.querySelector('#cin-tr-search')?.addEventListener('input', (e) => {
@@ -713,58 +765,57 @@ export async function renderCinemaView(container, app, params = {}) {
       renderTranscriptList();
     });
 
-    // Global Cinema Hotkeys!
-    cinemaKeyHandler = (ev) => {
-      const el = document.activeElement;
-      const tag = el?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
-      const modalRoot = document.querySelector('#modal-root');
-      if (modalRoot && !modalRoot.hidden) return;
-      if (ev.ctrlKey || ev.altKey || ev.metaKey) return;
-
-      const k = ev.key.toLowerCase();
-      if (ev.shiftKey && ev.key === 'ArrowLeft') {
-        ev.preventDefault();
+    function handleCinemaShortcut(code, key, shiftKey) {
+      const k = String(key || '').toLowerCase();
+      if (shiftKey && (code === 'ArrowLeft' || key === 'ArrowLeft')) {
         adjustSync(-0.25);
-        return;
+        return true;
       }
-      if (ev.shiftKey && ev.key === 'ArrowRight') {
-        ev.preventDefault();
+      if (shiftKey && (code === 'ArrowRight' || key === 'ArrowRight')) {
         adjustSync(0.25);
-        return;
+        return true;
       }
-      if (k === 's' || k === 'і' || k === 'ы') {
-        ev.preventDefault();
+      if (code === 'KeyS' || k === 's' || k === 'і' || k === 'ы') {
         triggerPeek(false);
-      } else if (k === 'u' || k === 'г') {
-        ev.preventDefault();
+        return true;
+      }
+      if (code === 'KeyU' || k === 'u' || k === 'г') {
         toggleUkLine();
-      } else if (k === 'r' || k === 'к') {
-        ev.preventDefault();
+        return true;
+      }
+      if (code === 'KeyR' || k === 'r' || k === 'к') {
         repeatCurrentCue();
-      } else if (k === 'a' || k === 'ф') {
-        ev.preventDefault();
+        return true;
+      }
+      if (code === 'KeyA' || k === 'a' || k === 'ф') {
         goPrevCue();
-      } else if (k === 'd' || k === 'в') {
-        ev.preventDefault();
+        return true;
+      }
+      if (code === 'KeyD' || k === 'd' || k === 'в') {
         goNextCue();
-      } else if (ev.key === ' ' || ev.code === 'Space') {
-        ev.preventDefault();
+        return true;
+      }
+      if (code === 'Space' || key === ' ') {
         if (isPlayerPlaying()) {
           try { activeYtPlayer?.pauseVideo(); } catch {}
         } else {
           try { activeYtPlayer?.playVideo(); } catch {}
         }
-      } else if (ev.key === '[') {
+        return true;
+      }
+      if (code === 'BracketLeft' || key === '[' || k === 'х') {
         const speeds = [0.6, 0.75, 0.85, 1.0, 1.15, 1.25, 1.5];
-        const i = Math.max(0, speeds.indexOf(Number(prefs.speed)) - 1);
+        const curI = speeds.indexOf(Number(prefs.speed));
+        const i = Math.max(0, (curI < 0 ? 3 : curI) - 1);
         prefs.speed = speeds[i];
         saveCinemaPrefs(prefs);
         const sel = container.querySelector('#cin-speed');
         if (sel) sel.value = String(prefs.speed);
         try { activeYtPlayer?.setPlaybackRate(prefs.speed); } catch {}
         app.toast(`Швидкість: ${prefs.speed}x`, 'info');
-      } else if (ev.key === ']') {
+        return true;
+      }
+      if (code === 'BracketRight' || key === ']' || k === 'ї' || k === 'ъ') {
         const speeds = [0.6, 0.75, 0.85, 1.0, 1.15, 1.25, 1.5];
         const curI = speeds.indexOf(Number(prefs.speed));
         const i = Math.min(speeds.length - 1, (curI < 0 ? 3 : curI) + 1);
@@ -774,9 +825,40 @@ export async function renderCinemaView(container, app, params = {}) {
         if (sel) sel.value = String(prefs.speed);
         try { activeYtPlayer?.setPlaybackRate(prefs.speed); } catch {}
         app.toast(`Швидкість: ${prefs.speed}x`, 'info');
+        return true;
+      }
+      if (code === 'Escape' || key === 'Escape') {
+        closeInteractivePopover();
+        return true;
+      }
+      return false;
+    }
+
+    // Global Cinema Hotkeys (capture phase + layout-independent ev.code!)
+    cinemaKeyHandler = (ev) => {
+      const el = document.activeElement;
+      const tag = el?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
+      const modalRoot = document.querySelector('#modal-root');
+      if (modalRoot && !modalRoot.hidden) return;
+      if (ev.ctrlKey || ev.altKey || ev.metaKey) return;
+
+      if (handleCinemaShortcut(ev.code, ev.key, ev.shiftKey)) {
+        ev.preventDefault();
+        ev.stopPropagation();
       }
     };
-    window.addEventListener('keydown', cinemaKeyHandler);
+    window.addEventListener('keydown', cinemaKeyHandler, true);
+
+    // Receive forwarded hotkeys from YouTube embed iframe when LexiQuest Chrome Extension is active!
+    cinemaMsgHandler = (ev) => {
+      const d = ev?.data;
+      if (!d || d.type !== 'LQ_IFRAME_KEY') return;
+      const modalRoot = document.querySelector('#modal-root');
+      if (modalRoot && !modalRoot.hidden) return;
+      handleCinemaShortcut(d.code || '', d.key || '', Boolean(d.shiftKey));
+    };
+    window.addEventListener('message', cinemaMsgHandler);
 
     // Mount YouTube IFrame Player
     mountYouTubePlayer();
@@ -809,6 +891,87 @@ export async function renderCinemaView(container, app, params = {}) {
     });
   }
 
+  function openImportSubtitlesModal() {
+    if (!activeVideo) return;
+    try { activeYtPlayer?.pauseVideo(); } catch {}
+    const ytUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(activeVideo.video_id)}`;
+    app.openModal(
+      `
+        <div class="modal-header">
+          <div>
+            <h2 style="font-size:19px;">📋 Імпорт субтитрів для відео</h2>
+            <div style="font-size:12.5px; color:var(--text-secondary);">
+              Підтримується копіювання з YouTube «Показати текст відео» (0:00 ...) або файли .SRT / .VTT
+            </div>
+          </div>
+          <button class="icon-btn" id="cin-imp-close" style="width:34px;">✕</button>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:10px;">
+          <div style="font-size:12.5px; background:var(--surface-2); padding:10px 12px; border-radius:10px; line-height:1.55; color:var(--text-secondary);">
+            <strong>Як взяти скрипт за 10 секунд:</strong><br/>
+            1. <a href="${ytUrl}" target="_blank" rel="noopener" style="color:var(--accent); font-weight:600;">Відкрий це відео на YouTube ↗</a><br/>
+            2. Під відео розгорни опис (<strong>«…ще»</strong>) → натисни <strong>«Показати текст відео»</strong> (Show transcript)<br/>
+            3. Виділи текст із таймкодами, скопіюй (Ctrl+C) і встав у поле нижче:
+          </div>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+              📂 Або вибери файл .SRT / .VTT
+              <input type="file" id="cin-imp-file" accept=".srt,.vtt,.txt" style="display:none;" />
+            </label>
+          </div>
+          <textarea class="input" id="cin-imp-text" rows="9" placeholder="0:00&#10;Welcome back to the channel!&#10;0:04&#10;Today we're looking at..."></textarea>
+          <div id="cin-imp-err" style="display:none; color:var(--rose); font-size:12.5px;"></div>
+          <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+            <button class="btn btn-secondary btn-sm" id="cin-imp-cancel">Скасувати</button>
+            <button class="btn btn-primary btn-sm" id="cin-imp-save">✅ Зберегти субтитри</button>
+          </div>
+        </div>
+      `,
+      (modal) => {
+        modal.querySelector('#cin-imp-close')?.addEventListener('click', () => app.closeModal());
+        modal.querySelector('#cin-imp-cancel')?.addEventListener('click', () => app.closeModal());
+
+        const textarea = modal.querySelector('#cin-imp-text');
+        const errEl = modal.querySelector('#cin-imp-err');
+        modal.querySelector('#cin-imp-file')?.addEventListener('change', async (e) => {
+          const f = e.target.files?.[0];
+          if (!f) return;
+          textarea.value = await f.text();
+        });
+
+        modal.querySelector('#cin-imp-save')?.addEventListener('click', async () => {
+          const raw = (textarea.value || '').trim();
+          if (!raw) {
+            errEl.textContent = 'Встав текст транскрипту або .SRT/.VTT.';
+            errEl.style.display = 'block';
+            return;
+          }
+          const btn = modal.querySelector('#cin-imp-save');
+          btn.disabled = true;
+          btn.textContent = 'Збереження...';
+          errEl.style.display = 'none';
+          try {
+            const res = await api.importYoutubeSubtitles(activeVideo.video_id, raw);
+            activeVideo = res.video;
+            knownWords = res.known_words || knownWords;
+            currentCueIdx = -1;
+            lastSpokenCueIdx = -1;
+            peekCueIdx = -1;
+            ukCache = new Map();
+            app.closeModal();
+            app.toast(`✅ Імпортовано ${res.imported_count} реплік!`, 'ok');
+            renderPlayerView();
+          } catch (err) {
+            errEl.textContent = err.message || 'Не вдалося розпізнати субтитри';
+            errEl.style.display = 'block';
+            btn.disabled = false;
+            btn.textContent = '✅ Зберегти субтитри';
+          }
+        });
+      }
+    );
+  }
+
   async function mountYouTubePlayer() {
     const YT = await loadYouTubeIframeAPI();
     const mount = container.querySelector('#cin-yt-mount');
@@ -829,6 +992,7 @@ export async function renderCinemaView(container, app, params = {}) {
       playerVars: {
         autoplay: 0,
         cc_load_policy: 0,
+        disablekb: 1,
         iv_load_policy: 3,
         rel: 0,
         modestbranding: 1,
@@ -841,6 +1005,15 @@ export async function renderCinemaView(container, app, params = {}) {
           } catch {}
         },
         onStateChange: (ev) => {
+          // Return keyboard focus from YouTube iframe back to LexiQuest so S/U/A/R/D/Space always work!
+          if (ev.data === 1 || ev.data === 2) {
+            setTimeout(() => {
+              if (document.activeElement && document.activeElement.tagName === 'IFRAME') {
+                try { document.activeElement.blur(); } catch {}
+                try { window.focus(); } catch {}
+              }
+            }, 80);
+          }
           // 2 = PAUSED, 0 = ENDED
           if (ev.data === 2 || ev.data === 0) {
             saveProgressNow(0);
@@ -851,6 +1024,7 @@ export async function renderCinemaView(container, app, params = {}) {
 
     pollTimer = setInterval(() => {
       if (!activeVideo || !activeYtPlayer) return;
+      if (Date.now() < seekLockUntil) return;
       const t = getPlayerTime();
       const idx = findCueIndexAt(t);
       const lastIdx = idx >= 0 ? idx : findLastSpokenIndexAt(t);

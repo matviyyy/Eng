@@ -8,8 +8,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   const webEnabledChk = document.getElementById('chk-web-enabled');
   const triggerSel = document.getElementById('sel-trigger');
   const domainBtn = document.getElementById('btn-toggle-domain');
+  const ytCard = document.getElementById('yt-card');
+  const ytBtn = document.getElementById('btn-send-yt');
+  const ytStatus = document.getElementById('yt-status');
 
   let currentHost = '';
+  let isYouTubeVideoTab = false;
   let blacklist = [];
 
   const saved = await chrome.storage.local.get([
@@ -24,14 +28,50 @@ document.addEventListener('DOMContentLoaded', async () => {
   triggerSel.value = saved.lq_web_trigger || 'selection_btn';
   blacklist = Array.isArray(saved.lq_web_blacklist) ? saved.lq_web_blacklist : [];
 
-  // Detect active tab domain for 1-click site toggle
+  // Detect active tab domain for 1-click site toggle & YouTube subtitle bridge
   const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
   try {
     const u = new URL(activeTab?.url || '');
     if (u.protocol === 'http:' || u.protocol === 'https:') {
       currentHost = (u.hostname || '').toLowerCase();
+      if (
+        /(?:^|\.)youtube\.com$/i.test(currentHost) &&
+        (u.searchParams.get('v') || /^\/(?:shorts|live)\/[A-Za-z0-9_-]{11}/.test(u.pathname))
+      ) {
+        isYouTubeVideoTab = true;
+      }
     }
   } catch {}
+
+  if (isYouTubeVideoTab && ytCard) {
+    ytCard.style.display = 'block';
+    ytBtn.addEventListener('click', () => {
+      if (!activeTab?.id) return;
+      ytBtn.disabled = true;
+      ytBtn.textContent = '⏳ Читаємо субтитри з YouTube...';
+      ytStatus.style.color = '#cbd5e1';
+      ytStatus.textContent = 'Автоматично відкриваємо скрипт на сторінці YouTube та передаємо в LexiQuest...';
+
+      chrome.runtime.sendMessage(
+        { type: 'LQ_SEND_YT_FROM_TAB', tabId: activeTab.id },
+        (res) => {
+          if (chrome.runtime.lastError || !res?.ok) {
+            ytBtn.disabled = false;
+            ytBtn.textContent = '🎬 Відкрити в LexiQuest із субтитрами';
+            ytStatus.style.color = '#fda4af';
+            ytStatus.textContent =
+              res?.error ||
+              chrome.runtime.lastError?.message ||
+              'Не вдалося витягнути субтитри.';
+            return;
+          }
+          ytStatus.style.color = '#6ee7b7';
+          ytStatus.textContent = `✅ Передано ${res.imported_count || 0} реплік! Відкриваємо LexiQuest...`;
+          setTimeout(() => window.close(), 400);
+        }
+      );
+    });
+  }
 
   function renderDomainBtn() {
     if (!currentHost || currentHost === '127.0.0.1' || currentHost === 'localhost') {
